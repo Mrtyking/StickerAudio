@@ -99,9 +99,9 @@ npm start
 ## Despliegue en Veltramon (vía repositorio)
 
 1. Conecta el repositorio `Mrtyking/StickerAudio` (rama `main`) en tu bot de Veltramon.
-2. Comandos: **install** `npm ci && npm run build` · **start** `npm start` (o usa el `Dockerfile` incluido, que instala FFmpeg).
+2. Comandos: **install** `npm install --ignore-scripts` · **start** `npm run start` (ejecuta TypeScript directo con tsx; no necesita build). También puedes usar el `Dockerfile` incluido.
 3. **No subas el `.env`** (está en `.gitignore`). Carga las variables en el panel de Veltramon: `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_ALLOWED_GUILD_IDS`, `DISCORD_ALLOWED_ROLE_ID`, etc. (ver `.env.example`).
-4. Si el host no tiene FFmpeg, el bot usa automáticamente los binarios incluidos (`ffmpeg-static` / `ffprobe-static`).
+4. Si el host no tiene FFmpeg, el bot usa automáticamente los binarios incluidos (`@ffmpeg-installer/ffmpeg` / `@ffprobe-installer/ffprobe`, que funcionan aunque la instalación use `--ignore-scripts`).
 5. Mantén `auth_info/` y `data/` en almacenamiento persistente para no perder la sesión de WhatsApp en cada reinicio.
 
 ## Scripts y pruebas
