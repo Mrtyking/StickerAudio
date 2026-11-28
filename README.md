@@ -85,14 +85,13 @@ npm start
 
 ### Comandos en WhatsApp
 
+La conversión de videos y GIFs es **100% automática** (sin comandos). Al generar el sticker, el bot elimina automáticamente el video original para mantener el grupo limpio (asegúrate de darle rol de **Administrador del grupo** a la cuenta del bot para que pueda borrar los videos de otros miembros).
+
 | Comando | Descripción |
 |---|---|
-| `#s+a` | Convierte un video, GIF o imagen+audio citado en **Sticker con Sonido** (también acepta `!s+a`, `/s+a`). |
-| `#s` | Convierte un video, GIF o imagen en sticker **sin audio**. |
-| `#s+a crop` / `#s+a full` | Sobrescribe el ajuste visual (`crop` recorta al centro; `full` mantiene todo el cuadro). |
-| `#autosticker on` / `off` | Activa o desactiva la conversión automática sin comandos en el grupo (solo admins/owner). |
-| `#id` | Muestra el JID del chat y de la comunidad padre (solo admins/owner). |
-| `#ayuda` | Muestra los comandos y el estado del modo automático. |
+| `/ready` | Activa el grupo (o comunidad) actual en la whitelist (solo owner / cuenta vinculada). |
+| `/unready` | Desactiva el grupo actual (solo owner / cuenta vinculada). |
+| `/ayuda` | Muestra las reglas del grupo y los límites máximos de duración y peso del video. |
 
 ---
 

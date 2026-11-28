@@ -10,9 +10,9 @@ export interface AppConfig {
   dataDir: string;
   allowPrivateChats: boolean;
   ownerUsers: Set<string>;
-  autoStickerInAllowedGroups: boolean;
   autoStickerIncludeImages: boolean;
   processOwnMessages: boolean;
+  deleteSourceMessage: boolean;
   commandPrefixes: string[];
   stickerPackName: string;
   stickerAuthor: string;
@@ -100,10 +100,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dataDir: path.resolve(env.DATA_DIR?.trim() || './data'),
     allowPrivateChats: parseBool(env.ALLOW_PRIVATE_CHATS, false),
     ownerUsers: new Set(parseCsv(env.OWNER_JIDS).map(normalizeUserIdentifier).filter(Boolean)),
-    autoStickerInAllowedGroups: parseBool(env.AUTO_STICKER_IN_ALLOWED_GROUPS, true),
     autoStickerIncludeImages: parseBool(env.AUTO_STICKER_INCLUDE_IMAGES, false),
-    processOwnMessages: parseBool(env.PROCESS_OWN_MESSAGES, false),
-    commandPrefixes: prefixes.length > 0 ? prefixes : ['#', '!', '/'],
+    processOwnMessages: parseBool(env.PROCESS_OWN_MESSAGES, true),
+    deleteSourceMessage: parseBool(env.DELETE_SOURCE_MESSAGE, true),
+    commandPrefixes: prefixes.length > 0 ? prefixes : ['/', '#', '!'],
     stickerPackName: (env.STICKER_PACK_NAME ?? 'StickerAudio').trim() || 'StickerAudio',
     stickerAuthor: (env.STICKER_AUTHOR ?? 'Mrtyking').trim() || 'Mrtyking',
     stickerEmoji: (env.STICKER_EMOJI ?? '🔊').trim() || '🔊',

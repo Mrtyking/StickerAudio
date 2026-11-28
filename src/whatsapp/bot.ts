@@ -23,7 +23,6 @@ import type { AppConfig, StickerFit } from '../config.js';
 import { convertToStickerMedia } from '../media/converter.js';
 import {
   isChatAllowed,
-  isGroupAdminSender,
   isOwnerSender,
   parseBotCommand,
 } from './accessControl.js';
@@ -64,12 +63,6 @@ interface VisualMediaRef {
   message: proto.IMessage;
   sourceKey: WAMessage['key'];
   isGifPlayback: boolean;
-}
-
-interface AudioMediaRef {
-  mimetype: string;
-  message: proto.IMessage;
-  sourceKey: WAMessage['key'];
 }
 
 class AsyncConcurrencyQueue {
@@ -204,38 +197,6 @@ function extractVisualFromContent(
   return undefined;
 }
 
-function extractAudioFromContent(
-  content: proto.IMessage | undefined,
-  key: WAMessage['key']
-): AudioMediaRef | undefined {
-  if (!content) return undefined;
-  if (content.audioMessage) {
-    return {
-      mimetype: content.audioMessage.mimetype || 'audio/ogg; codecs=opus',
-      message: { audioMessage: content.audioMessage },
-      sourceKey: key,
-    };
-  }
-  if (content.videoMessage) {
-    return {
-      mimetype: content.videoMessage.mimetype || 'video/mp4',
-      message: { videoMessage: content.videoMessage },
-      sourceKey: key,
-    };
-  }
-  if (content.documentMessage) {
-    const mime = (content.documentMessage.mimetype || '').toLowerCase();
-    if (mime.startsWith('audio/') || mime.startsWith('video/')) {
-      return {
-        mimetype: mime,
-        message: { documentMessage: content.documentMessage },
-        sourceKey: key,
-      };
-    }
-  }
-  return undefined;
-}
-
 export class WhatsAppManager extends EventEmitter {
   readonly groupSettings: GroupSettingsStore;
   readonly logger: pino.Logger;
@@ -313,10 +274,7 @@ export class WhatsAppManager extends EventEmitter {
           isCommunity: Boolean(g.isCommunity),
           linkedParent: g.linkedParent,
           authorized: isChatAllowed(g.id, g, this.config, this.groupSettings),
-          autoStickerEnabled: this.groupSettings.isAutoStickerEnabled(
-            g.id,
-            this.config.autoStickerInAllowedGroups
-          ),
+          autoStickerEnabled: true,
         };
       })
       .sort((a, b) => a.subject.localeCompare(b.subject));
@@ -626,6 +584,19 @@ export class WhatsAppManager extends EventEmitter {
     }
   }
 
+  private async safeDeleteMessage(sock: WASocket, msg: WAMessage): Promise<boolean> {
+    const jid = msg.key.remoteJid;
+    if (!jid || !msg.key.id) return false;
+    try {
+      const sent = await sock.sendMessage(jid, { delete: msg.key });
+      this.botSentMessageIds.add(sent?.key.id);
+      return true;
+    } catch (err) {
+      this.logger.debug({ err, jid }, 'No se pudo borrar el mensaje original (¿el bot es admin del grupo?)');
+      return false;
+    }
+  }
+
   private async sendTextReply(sock: WASocket, msg: WAMessage, text: string): Promise<void> {
     const jid = msg.key.remoteJid;
     if (!jid) return;
@@ -671,22 +642,6 @@ export class WhatsAppManager extends EventEmitter {
     const isGroup = isJidGroup(chatJid);
     const groupMeta = isGroup ? await this.getGroupMeta(sock, chatJid) : undefined;
 
-    if (command?.kind === 'get_id') {
-      if (!isOwnerSender(msg, this.config) && !(isGroup && isGroupAdminSender(msg, groupMeta, this.config))) {
-        return;
-      }
-      const lines = [
-        `*ID de este chat:* \`${chatJid}\``,
-        ...(groupMeta?.subject ? [`*Nombre:* ${groupMeta.subject}`] : []),
-        ...(groupMeta?.linkedParent
-          ? [`*Comunidad padre:* \`${groupMeta.linkedParent}\``]
-          : []),
-        `*Estado:* ${isChatAllowed(chatJid, groupMeta, this.config, this.groupSettings) ? 'Autorizado ✅' : 'No autorizado ⚠️'}`,
-      ];
-      await this.sendTextReply(sock, msg, lines.join('\n'));
-      return;
-    }
-
     if (command?.kind === 'ready' || command?.kind === 'unready') {
       // Only the owner of the linked WhatsApp account (or OWNER_JIDS) can activate/deactivate groups.
       if (!isOwnerSender(msg, this.config)) return;
@@ -703,12 +658,12 @@ export class WhatsAppManager extends EventEmitter {
         await this.sendTextReply(
           sock,
           msg,
-          '✅ *Grupo activado.* Envía un video o GIF y lo convierto en sticker con sonido (o usa `#s+a`).'
+          `✅ *Grupo activado.*\nEnvía cualquier video o GIF (máx. *${this.config.maxDurationSeconds}s*) y se convertirá automáticamente en Sticker con Sonido. Escribe \`/ayuda\` para ver los límites.`
         );
       } else {
         await this.groupSettings.removeAllowedGroup(chatJid);
         await this.groupSettings.removeAllowedCommunity(chatJid);
-        await this.sendTextReply(sock, msg, '⛔ *Grupo desactivado.* Escribe /ready para activarlo otra vez.');
+        await this.sendTextReply(sock, msg, '⛔ *Grupo desactivado.* Escribe `/ready` para activarlo otra vez.');
       }
       return;
     }
@@ -718,90 +673,31 @@ export class WhatsAppManager extends EventEmitter {
     }
 
     if (command?.kind === 'help') {
-      const p = this.config.commandPrefixes[0] ?? '#';
-      const autoActive = isGroup
-        ? this.groupSettings.isAutoStickerEnabled(chatJid, this.config.autoStickerInAllowedGroups)
-        : false;
+      const maxSec = this.config.maxDurationSeconds;
       const helpMsg = [
-        '*StickerAudio Bot*',
-        `• Envía un video o GIF con \`${p}s+a\` (o responde a uno) para crear un *Sticker con Sonido*.`,
-        `• Usa \`${p}s\` para crear un sticker *sin audio*.`,
-        `• Opcional: añade \`crop\` o \`full\` al comando (ej. \`${p}s+a crop\`).`,
-        ...(isGroup
-          ? [
-              `• Modo automático en este grupo: *${autoActive ? 'Activado' : 'Desactivado'}* (${p}autosticker on|off).`,
-            ]
+        '*Guía de Stickers con Sonido*',
+        '',
+        '• *Uso automático:* Envía cualquier *video con audio* o *GIF* directamente al grupo (sin comandos).',
+        `• *Duración máxima:* Hasta *${maxSec} segundos* por video (si dura más, se recortan automáticamente los primeros ${maxSec} segundos).`,
+        '• *Peso máximo:* Compresión automática a menos de *1 MB* en formato WebP 512×512 + audio Opus.',
+        ...(this.config.deleteSourceMessage
+          ? ['• *Limpieza automática:* Al enviar el sticker, el video original se elimina del chat para mantener el grupo ordenado.']
           : []),
+        '• *Reproducción:* Toca el sticker para escuchar su sonido (requiere tener WhatsApp actualizado).',
       ].join('\n');
       await this.sendTextReply(sock, msg, helpMsg);
       return;
     }
 
-    if (command?.kind === 'toggle_autosticker') {
-      if (!isGroup) return;
-      if (!isGroupAdminSender(msg, groupMeta, this.config)) {
-        await this.sendTextReply(sock, msg, 'Solo administradores del grupo pueden cambiar el modo automático.');
-        return;
-      }
-      const current = this.groupSettings.isAutoStickerEnabled(
-        chatJid,
-        this.config.autoStickerInAllowedGroups
-      );
-      const next = command.enabled ?? !current;
-      await this.groupSettings.setAutoSticker(chatJid, next);
-      await this.sendTextReply(
-        sock,
-        msg,
-        next
-          ? 'Modo automático *activado* en este grupo: cualquier video o GIF se convertirá en sticker.'
-          : 'Modo automático *desactivado* en este grupo: usa `#s+a` o `#s` para crear stickers.'
-      );
-      return;
-    }
+    if (msg.key.fromMe && !this.config.processOwnMessages) return;
 
-    const isStickerCommand =
-      command?.kind === 'sticker_with_audio' || command?.kind === 'sticker_no_audio';
     const contextInfo = extractContextInfo(unwrapped);
-    const quotedUnwrapped = contextInfo?.quotedMessage
-      ? unwrapExtendedMessageContent(contextInfo.quotedMessage)
-      : undefined;
-    const quotedKey: WAMessage['key'] = {
-      remoteJid: chatJid,
-      id: contextInfo?.stanzaId ?? msg.key.id,
-      fromMe: false,
-      participant: contextInfo?.participant ?? undefined,
-    };
-
-    const directVisual = extractVisualFromContent(unwrapped, msg.key, false);
-    const quotedVisual = isStickerCommand
-      ? extractVisualFromContent(quotedUnwrapped, quotedKey, true)
-      : undefined;
-    const visual = directVisual ?? quotedVisual;
+    const visual = extractVisualFromContent(unwrapped, msg.key, false);
     if (!visual) return;
+    if (visual.kind === 'image' && !visual.isGifPlayback && !this.config.autoStickerIncludeImages) return;
 
-    const autoEnabledForGroup =
-      isGroup &&
-      this.groupSettings.isAutoStickerEnabled(chatJid, this.config.autoStickerInAllowedGroups);
-
-    if (!isStickerCommand) {
-      if (!autoEnabledForGroup) return;
-      if (msg.key.fromMe && !this.config.processOwnMessages) return;
-      if (visual.kind === 'image' && !visual.isGifPlayback && !this.config.autoStickerIncludeImages) return;
-    }
-
-    const includeAudio =
-      command?.kind === 'sticker_no_audio'
-        ? false
-        : command?.kind === 'sticker_with_audio'
-          ? true
-          : !visual.isGifPlayback;
-
-    const externalAudioRef =
-      includeAudio && (visual.kind === 'image' || visual.kind === 'sticker')
-        ? extractAudioFromContent(quotedUnwrapped, quotedKey)
-        : undefined;
-
-    const fit: StickerFit = command?.fitOverride ?? this.config.stickerFit;
+    const includeAudio = !visual.isGifPlayback;
+    const fit: StickerFit = this.config.stickerFit;
 
     await this.jobQueue.run(async () => {
       await this.safeReact(sock, msg, this.config.reactProcessing);
@@ -814,20 +710,9 @@ export class WhatsAppManager extends EventEmitter {
           { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
         );
 
-        let externalAudioBuffer: Buffer | undefined;
-        if (externalAudioRef) {
-          externalAudioBuffer = await downloadMediaMessage(
-            { key: externalAudioRef.sourceKey, message: externalAudioRef.message },
-            'buffer',
-            {},
-            { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
-          );
-        }
-
         const converted = await convertToStickerMedia({
           inputBuffer: visualBuffer,
           inputMime: visual.mimetype,
-          externalAudioBuffer,
           includeAudio,
           packName: this.config.stickerPackName,
           author: this.config.stickerAuthor,
@@ -842,7 +727,7 @@ export class WhatsAppManager extends EventEmitter {
           contextInfo?.expiration ?? groupMeta?.ephemeralDuration ?? undefined;
 
         const sent = await sendConvertedSticker(sock, chatJid, converted, {
-          quoted: msg,
+          quoted: this.config.deleteSourceMessage ? undefined : msg,
           ephemeralExpiration,
           emoji: this.config.stickerEmoji,
           logger: this.logger,
@@ -850,13 +735,22 @@ export class WhatsAppManager extends EventEmitter {
         this.botSentMessageIds.add(sent?.key.id);
         this.stickersGenerated++;
 
-        await this.safeReact(sock, msg, this.config.reactDone);
+        if (this.config.deleteSourceMessage) {
+          const deleted = await this.safeDeleteMessage(sock, msg);
+          if (!deleted) {
+            await this.safeReact(sock, msg, this.config.reactDone);
+          }
+        } else {
+          await this.safeReact(sock, msg, this.config.reactDone);
+        }
+
         this.logger.info(
           {
             chatJid,
             withSound: Boolean(converted.oggBuffer),
             webpBytes: converted.webpBuffer.length,
             oggBytes: converted.oggBuffer?.length ?? 0,
+            deletedSource: this.config.deleteSourceMessage,
           },
           'Sticker enviado correctamente'
         );

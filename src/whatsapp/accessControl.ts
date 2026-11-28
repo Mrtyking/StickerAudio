@@ -1,12 +1,8 @@
 import { isJidGroup, type GroupMetadata, type WAMessage } from '@whiskeysockets/baileys';
-import { normalizeUserIdentifier, type AppConfig, type StickerFit } from '../config.js';
+import { normalizeUserIdentifier, type AppConfig } from '../config.js';
 import type { GroupSettingsStore } from './groupSettings.js';
 
 export type ParsedCommand =
-  | { kind: 'sticker_with_audio'; fitOverride?: StickerFit }
-  | { kind: 'sticker_no_audio'; fitOverride?: StickerFit }
-  | { kind: 'toggle_autosticker'; enabled?: boolean }
-  | { kind: 'get_id' }
   | { kind: 'ready' }
   | { kind: 'unready' }
   | { kind: 'help' };
@@ -21,41 +17,15 @@ export function parseBotCommand(text: string, prefixes: string[]): ParsedCommand
   const body = trimmed.slice(prefix.length).trim();
   if (!body) return undefined;
 
-  const parts = body.split(/\s+/);
-  const cmd = (parts[0] ?? '').toLowerCase();
-  const arg1 = (parts[1] ?? '').toLowerCase();
-  const fitOverride: StickerFit | undefined =
-    arg1 === 'crop' || arg1 === 'cover'
-      ? 'cover'
-      : arg1 === 'full' || arg1 === 'contain'
-        ? 'contain'
-        : undefined;
+  const cmd = (body.split(/\s+/)[0] ?? '').toLowerCase();
 
-  if (['s+a', 'sa', 'stickeraudio', 'stickersound', 'soundsticker'].includes(cmd)) {
-    return { kind: 'sticker_with_audio', fitOverride };
-  }
-  if (['s', 'sticker', 'stiker'].includes(cmd)) {
-    return { kind: 'sticker_no_audio', fitOverride };
-  }
-  if (['autosticker', 'auto'].includes(cmd)) {
-    if (['on', 'activar', '1', 'true', 'si', 'sí'].includes(arg1)) {
-      return { kind: 'toggle_autosticker', enabled: true };
-    }
-    if (['off', 'desactivar', '0', 'false', 'no'].includes(arg1)) {
-      return { kind: 'toggle_autosticker', enabled: false };
-    }
-    return { kind: 'toggle_autosticker' };
-  }
   if (cmd === 'ready') {
     return { kind: 'ready' };
   }
   if (cmd === 'unready') {
     return { kind: 'unready' };
   }
-  if (['id', 'jid', 'groupid'].includes(cmd)) {
-    return { kind: 'get_id' };
-  }
-  if (['ayuda', 'help', 'comandos'].includes(cmd)) {
+  if (['ayuda', 'help', 'info', 'reglas'].includes(cmd)) {
     return { kind: 'help' };
   }
   return undefined;

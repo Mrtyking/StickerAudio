@@ -14,15 +14,14 @@ import {
 } from '../src/whatsapp/accessControl.js';
 import { GroupSettingsStore } from '../src/whatsapp/groupSettings.js';
 
-test('parseBotCommand recognizes #s+a, #s, /ready, /unready and admin commands', () => {
-  const prefixes = ['#', '!', '/'];
-  assert.deepEqual(parseBotCommand('#s+a', prefixes), { kind: 'sticker_with_audio', fitOverride: undefined });
-  assert.deepEqual(parseBotCommand('!s+a crop', prefixes), { kind: 'sticker_with_audio', fitOverride: 'cover' });
-  assert.deepEqual(parseBotCommand('/s full', prefixes), { kind: 'sticker_no_audio', fitOverride: 'contain' });
+test('parseBotCommand only recognizes /ready, /unready, and /ayuda (/help)', () => {
+  const prefixes = ['/', '#', '!'];
   assert.deepEqual(parseBotCommand('/ready', prefixes), { kind: 'ready' });
   assert.deepEqual(parseBotCommand('/unready', prefixes), { kind: 'unready' });
-  assert.deepEqual(parseBotCommand('#autosticker off', prefixes), { kind: 'toggle_autosticker', enabled: false });
-  assert.deepEqual(parseBotCommand('#id', prefixes), { kind: 'get_id' });
+  assert.deepEqual(parseBotCommand('/ayuda', prefixes), { kind: 'help' });
+  assert.deepEqual(parseBotCommand('/help', prefixes), { kind: 'help' });
+  assert.equal(parseBotCommand('#s+a', prefixes), undefined);
+  assert.equal(parseBotCommand('#s', prefixes), undefined);
   assert.equal(parseBotCommand('hola que tal', prefixes), undefined);
 });
 
@@ -44,7 +43,6 @@ test('/ready whitelist: only activated groups (or subgroups of an activated comm
     await store.addAllowedCommunity('120363000000000999@g.us');
     assert.equal(isAuthorizedGroup(sub.id, sub, store), true);
 
-    // persisted across restarts
     const reloaded = new GroupSettingsStore(dir);
     await reloaded.load();
     assert.equal(isChatAllowed('120363000000000111@g.us', undefined, cfg, reloaded), true);
