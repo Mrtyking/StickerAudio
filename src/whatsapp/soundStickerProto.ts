@@ -174,6 +174,79 @@ export function installSoundStickerProtoPatch(): void {
   };
 }
 
+const ALBUM_ASSOCIATION = proto.MessageAssociation.AssociationType.MEDIA_ALBUM;
+const DUAL_UPLOAD_ASSOCIATIONS = new Set<number>([
+  proto.MessageAssociation.AssociationType.HD_VIDEO_DUAL_UPLOAD,
+  proto.MessageAssociation.AssociationType.HD_IMAGE_DUAL_UPLOAD,
+  proto.MessageAssociation.AssociationType.MOTION_PHOTO,
+  proto.MessageAssociation.AssociationType.HEVC_VIDEO_DUAL_UPLOAD,
+  proto.MessageAssociation.AssociationType.STICKER_ANNOTATION,
+  proto.MessageAssociation.AssociationType.EVENT_COVER_IMAGE,
+]);
+
+/**
+ * Detects secondary WhatsApp message stanzas produced for a single user upload —
+ * specifically HD/HEVC video dual uploads (`HD_VIDEO_DUAL_UPLOAD`, `HEVC_VIDEO_DUAL_UPLOAD`),
+ * HD photo dual uploads, Live/Motion photo streams, and message caption edits —
+ * while still allowing genuine multi-item `MEDIA_ALBUM` items.
+ */
+export function isAuxiliaryAssociatedMessage(
+  content: proto.IMessage | null | undefined
+): boolean {
+  let current: proto.IMessage | null | undefined = content;
+  let sawAssociatedChildWrapper = false;
+  let sawMediaAlbumType = false;
+
+  for (let i = 0; i < 8 && current; i++) {
+    if (current.editedMessage) {
+      return true;
+    }
+
+    const assoc = current.messageContextInfo?.messageAssociation;
+    if (assoc) {
+      const assocType = Number(assoc.associationType ?? 0);
+      if (assocType === ALBUM_ASSOCIATION) {
+        sawMediaAlbumType = true;
+      } else if (DUAL_UPLOAD_ASSOCIATIONS.has(assocType) || Boolean(assoc.parentMessageKey?.id)) {
+        return true;
+      }
+    }
+
+    if (current.associatedChildMessage) {
+      sawAssociatedChildWrapper = true;
+      current = current.associatedChildMessage.message;
+      continue;
+    }
+    if (current.deviceSentMessage?.message) {
+      current = current.deviceSentMessage.message;
+      continue;
+    }
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+      continue;
+    }
+    if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+      continue;
+    }
+    if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+      continue;
+    }
+    break;
+  }
+
+  return sawAssociatedChildWrapper && !sawMediaAlbumType;
+}
+
 /**
  * Unwraps ephemeral/viewOnce wrappers AND WhatsApp's field-134 audioStickerMessage wrapper.
  */

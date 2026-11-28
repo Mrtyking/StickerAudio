@@ -6,6 +6,7 @@ import {
   AUDIO_STICKER_FIELD,
   extractSoundStickerAudio,
   installSoundStickerProtoPatch,
+  isAuxiliaryAssociatedMessage,
   STICKER_AUDIO_FIELD,
   STICKER_EMOJIS_FIELD,
   STICKER_PREMIUM_FIELD,
@@ -179,4 +180,84 @@ test('Sound Sticker preserves senderKeyDistributionMessage and deviceSentMessage
   const decodedDsm = proto.Message.decode(dsmWire);
   assert.equal(decodedDsm.deviceSentMessage?.destinationJid, '120363000000000001@g.us');
   assert.equal(extractSoundStickerAudio(decodedDsm.deviceSentMessage?.message)?.mimetype, 'audio/ogg; codecs=opus');
+});
+
+test('isAuxiliaryAssociatedMessage filters HD/HEVC dual-upload child videos while allowing SD parent and albums', () => {
+  // Normal SD parent video must pass (returns false)
+  assert.equal(
+    isAuxiliaryAssociatedMessage({
+      videoMessage: { mimetype: 'video/mp4', seconds: 10 },
+    }),
+    false
+  );
+
+  // iPhone HD_VIDEO_DUAL_UPLOAD wrapped in associatedChildMessage must be skipped (returns true)
+  assert.equal(
+    isAuxiliaryAssociatedMessage({
+      associatedChildMessage: {
+        message: {
+          videoMessage: { mimetype: 'video/mp4', seconds: 10 },
+        },
+      },
+      messageContextInfo: {
+        messageAssociation: {
+          associationType: proto.MessageAssociation.AssociationType.HD_VIDEO_DUAL_UPLOAD,
+          parentMessageKey: { id: 'PARENT_MSG_1' },
+        },
+      },
+    }),
+    true
+  );
+
+  // iPhone HEVC_VIDEO_DUAL_UPLOAD inside ephemeralMessage must be skipped (returns true)
+  assert.equal(
+    isAuxiliaryAssociatedMessage({
+      ephemeralMessage: {
+        message: {
+          associatedChildMessage: {
+            message: {
+              videoMessage: { mimetype: 'video/mp4', seconds: 10 },
+              messageContextInfo: {
+                messageAssociation: {
+                  associationType: proto.MessageAssociation.AssociationType.HEVC_VIDEO_DUAL_UPLOAD,
+                  parentMessageKey: { id: 'PARENT_MSG_2' },
+                },
+              },
+            },
+          },
+        },
+      },
+    }),
+    true
+  );
+
+  // Genuine multi-video album item (MEDIA_ALBUM) must be allowed (returns false)
+  assert.equal(
+    isAuxiliaryAssociatedMessage({
+      associatedChildMessage: {
+        message: {
+          videoMessage: { mimetype: 'video/mp4', seconds: 6 },
+        },
+      },
+      messageContextInfo: {
+        messageAssociation: {
+          associationType: proto.MessageAssociation.AssociationType.MEDIA_ALBUM,
+          parentMessageKey: { id: 'ALBUM_PARENT_1' },
+        },
+      },
+    }),
+    false
+  );
+
+  // Caption edit must be skipped (returns true)
+  assert.equal(
+    isAuxiliaryAssociatedMessage({
+      editedMessage: {
+        message: {
+          videoMessage: { mimetype: 'video/mp4', caption: 'editado' },
+        },
+      },
+    }),
+    true
+  );
 });

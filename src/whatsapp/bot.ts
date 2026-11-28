@@ -33,6 +33,7 @@ import {
 import { GroupSettingsStore } from './groupSettings.js';
 import {
   installSoundStickerProtoPatch,
+  isAuxiliaryAssociatedMessage,
   unwrapExtendedMessageContent,
 } from './soundStickerProto.js';
 import { sendConvertedSticker } from './soundStickerSender.js';
@@ -719,6 +720,10 @@ export class WhatsAppManager extends EventEmitter {
     if (!chatJid || !msg.message) return;
     if (isJidStatusBroadcast(chatJid) || isJidNewsletter(chatJid)) return;
     if (this.botSentMessageIds.has(msg.key.id)) return;
+
+    // Skip WhatsApp HD/HEVC dual-upload child stanzas (iOS/Android send SD parent + HD/HEVC child
+    // as two separate messages for a single HD video) and edited-caption messages.
+    if (isAuxiliaryAssociatedMessage(msg.message)) return;
 
     const unwrapped = unwrapExtendedMessageContent(msg.message);
     if (!unwrapped) return;
