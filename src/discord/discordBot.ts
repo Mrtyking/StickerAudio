@@ -61,7 +61,22 @@ function buildSlashCommands() {
   return [setupPanel.toJSON(), waGroup.toJSON()];
 }
 
-async function registerGuildCommands(config: AppConfig, logger: WhatsAppManager['logger']): Promise<void> {
+async function registerCommandsForGuild(
+  rest: REST,
+  clientId: string,
+  guildId: string,
+  body: ReturnType<typeof buildSlashCommands>,
+  logger: WhatsAppManager['logger']
+): Promise<void> {
+  await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body });
+  logger.info({ guildId }, 'Discord slash commands registered for whitelisted guild');
+}
+
+async function registerGuildCommands(
+  client: Client,
+  config: AppConfig,
+  logger: WhatsAppManager['logger']
+): Promise<void> {
   if (!config.discordClientId) {
     logger.warn('DISCORD_CLIENT_ID is empty; skipping automatic slash command registration.');
     return;
@@ -73,8 +88,22 @@ async function registerGuildCommands(config: AppConfig, logger: WhatsAppManager[
   await rest.put(Routes.applicationCommands(config.discordClientId), { body: [] });
 
   for (const guildId of config.discordAllowedGuildIds) {
-    await rest.put(Routes.applicationGuildCommands(config.discordClientId, guildId), { body });
-    logger.info({ guildId }, 'Discord slash commands registered for whitelisted guild');
+    if (!client.guilds.cache.has(guildId)) {
+      const inviteUrl = `https://discord.com/oauth2/authorize?client_id=${config.discordClientId}&permissions=2147535872&integration_type=0&scope=bot+applications.commands`;
+      logger.warn(
+        { guildId, inviteUrl },
+        'Bot is not currently a member of whitelisted guild. Invite it with bot + applications.commands scopes; commands will register automatically on join.'
+      );
+      continue;
+    }
+    try {
+      await registerCommandsForGuild(rest, config.discordClientId, guildId, body, logger);
+    } catch (err) {
+      logger.error(
+        { err, guildId },
+        'Failed registering slash commands for guild (verify bot was invited with applications.commands scope)'
+      );
+    }
   }
 }
 
@@ -110,6 +139,12 @@ export async function startDiscordBot(
   });
 
   async function enforceWhitelist(): Promise<void> {
+    if (config.discordAllowedGuildIds.size === 0) {
+      logger.warn(
+        'DISCORD_ALLOWED_GUILD_IDS is empty! Interactions are blocked, but skipping auto-leave until configured.'
+      );
+      return;
+    }
     for (const guild of client.guilds.cache.values()) {
       if (!isGuildAllowed(guild.id, config.discordAllowedGuildIds)) {
         logger.warn({ guildId: guild.id, name: guild.name }, 'Leaving non-whitelisted Discord guild');
@@ -291,7 +326,7 @@ export async function startDiscordBot(
     logger.info({ tag: readyClient.user.tag }, 'Discord bot ready');
     await enforceWhitelist();
     try {
-      await registerGuildCommands(config, logger);
+      await registerGuildCommands(client, config, logger);
     } catch (err) {
       logger.error({ err }, 'Failed registering Discord slash commands');
     }
@@ -299,11 +334,29 @@ export async function startDiscordBot(
 
   client.on('guildCreate', async (guild) => {
     if (!isGuildAllowed(guild.id, config.discordAllowedGuildIds)) {
-      logger.warn({ guildId: guild.id, name: guild.name }, 'Unauthorized guild joined; leaving immediately');
+      if (config.discordAllowedGuildIds.size > 0) {
+        logger.warn({ guildId: guild.id, name: guild.name }, 'Unauthorized guild joined; leaving immediately');
+        try {
+          await guild.leave();
+        } catch (err) {
+          logger.error({ err, guildId: guild.id }, 'Failed leaving unauthorized guild');
+        }
+      }
+      return;
+    }
+
+    if (config.discordClientId) {
       try {
-        await guild.leave();
+        const rest = new REST({ version: '10' }).setToken(config.discordToken);
+        await registerCommandsForGuild(
+          rest,
+          config.discordClientId,
+          guild.id,
+          buildSlashCommands(),
+          logger
+        );
       } catch (err) {
-        logger.error({ err, guildId: guild.id }, 'Failed leaving unauthorized guild');
+        logger.error({ err, guildId: guild.id }, 'Failed registering slash commands on guild join');
       }
     }
   });
