@@ -15,7 +15,8 @@ Bot de WhatsApp + panel de control en **Discord Components V2** construido con *
   - **Detección de sesión/grupo ya vinculado:** tanto en Discord (`/setuppanel`, QR, Pairing Code) como en WhatsApp (`/ready`) detecta si ya está activo y responde sin duplicar ni reiniciar sesiones.
 - **Stickers con Sonido HD sincronizados y Multi-Grupo:**
   - **Múltiples grupos/comunidades simultáneos:** cualquier administrador de un grupo donde esté el bot (o el owner / admins delegados con `/addadmin`) puede autorizar el grupo con `/ready`.
-  - **Para todos en el grupo autorizado:** una vez autorizado, cualquier miembro o administrador que envíe un video o GIF recibe su **Sticker con Sonido** automáticamente.
+  - **Para todos en el grupo autorizado:** una vez autorizado, cualquier miembro o administrador que envíe un video, GIF o **enlace de TikTok / Instagram Reel** recibe su **Sticker con Sonido** automáticamente.
+  - **TikTok e Instagram HD sin marca de agua:** al pegar un link de TikTok o Instagram en el grupo, el bot reacciona al enlace (`⏳`), envía el **video en HD sin marca de agua** (`✅`), reacciona enseguida a ese video (`⏳`) y responde con el **Sticker con Sonido** sincronizado (`✅`).
   - **Reacción sin borrar el video:** el bot primero reacciona al video enviado (`⏳`), codifica audio + animación en paralelo, responde citando el video con el sticker HD (`512×512` `lanczos` hasta `24 fps` + audio **Ogg/Opus** `64 kbps` 48 kHz sincronizado con `PTS=0`) y actualiza la reacción (`✅`), conservando el video original en el chat.
 
 ---

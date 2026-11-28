@@ -24,6 +24,10 @@ import { normalizeUserIdentifier, type AppConfig, type StickerFit } from '../con
 import { createAppLogger, createSilentLogger } from '../logger.js';
 import { convertToStickerMedia } from '../media/converter.js';
 import {
+  downloadSocialVideo,
+  extractSocialVideoUrl,
+} from '../media/socialDownloader.js';
+import {
   isAuthorizedGroup,
   isChatAllowed,
   isGroupAdminSender,
@@ -731,10 +735,11 @@ export class WhatsAppManager extends EventEmitter {
     const text = extractMessageText(unwrapped);
     const command = parseBotCommand(text, this.config.commandPrefixes);
     const visual = extractVisualFromContent(unwrapped, msg.key, false);
+    const socialUrl = !command && !visual ? extractSocialVideoUrl(text) : undefined;
 
-    // Ignore messages without commands or media before claiming msg.key.id so undecrypted
-    // SenderKey stubs do not consume the message ID prior to retry delivery.
-    if (!command && !visual) return;
+    // Ignore messages without commands, media, or TikTok/Instagram links before claiming msg.key.id
+    // so undecrypted SenderKey stubs do not consume the message ID prior to retry delivery.
+    if (!command && !visual && !socialUrl) return;
 
     // Synchronous message-ID deduplication BEFORE any await: blocks duplicate Baileys
     // event-buffer flushes, companion deviceSentMessage echoes, and PDO placeholder resends.
@@ -843,9 +848,9 @@ export class WhatsAppManager extends EventEmitter {
       const helpMsg = [
         '*Guía de Stickers con Sonido*',
         '',
-        '• *Uso automático:* Cualquier miembro o administrador puede enviar un *video con audio* o *GIF* directamente al grupo.',
-        '• *Proceso:* El bot reacciona al video mientras lo procesa y responde con el *Sticker con Sonido* sincronizado en alta calidad.',
-        `• *Duración máxima:* Hasta *${maxSec} segundos* por video (si dura más, se toman automáticamente los primeros ${maxSec} segundos).`,
+        '• *Videos y GIFs:* Envía cualquier *video con audio* o *GIF* al grupo y el bot responderá automáticamente con su *Sticker con Sonido*.',
+        '• *TikTok e Instagram sin marca de agua:* Envía un enlace de *TikTok* o *Instagram Reel*; el bot descargará primero el *video en HD sin marca de agua* y enseguida te enviará su *Sticker con Sonido*.',
+        `• *Duración máxima del sticker:* Hasta *${maxSec} segundos* (si el video dura más, el sticker toma los primeros ${maxSec} segundos y conserva el video completo arriba).`,
         '• *Calidad:* Resolución 512×512 fluida + audio Opus sincronizado (< 1 MB).',
         '• *Reproducción:* Toca el sticker generado para escuchar su sonido (requiere WhatsApp actualizado).',
       ].join('\n');
@@ -854,6 +859,87 @@ export class WhatsAppManager extends EventEmitter {
     }
 
     if (msg.key.fromMe && !this.config.processOwnMessages) return;
+
+    if (socialUrl) {
+      if (this.isCommandOnCooldown(`link:${chatJid}:${socialUrl.url}`, 20_000)) {
+        return;
+      }
+
+      // Step 1: React with processing state to the link message right away.
+      await this.safeReact(sock, msg, this.config.reactProcessing);
+
+      await this.jobQueue.run(async () => {
+        let sentVideoMsg: WAMessage | undefined;
+        const ephemeralExpiration =
+          contextInfo?.expiration ?? groupMeta?.ephemeralDuration ?? undefined;
+
+        try {
+          const downloaded = await downloadSocialVideo(socialUrl);
+
+          sentVideoMsg = await sock.sendMessage(
+            chatJid,
+            {
+              video: downloaded.buffer,
+              mimetype: downloaded.mime,
+            },
+            {
+              quoted: msg,
+              ephemeralExpiration,
+            }
+          );
+          this.rememberSentMessage(sentVideoMsg);
+          await this.safeReact(sock, msg, this.config.reactDone);
+
+          // Step 2: React with processing state to the newly sent clean HD video, then convert & send Sound Sticker.
+          if (sentVideoMsg) {
+            await this.safeReact(sock, sentVideoMsg, this.config.reactProcessing);
+          }
+
+          const converted = await convertToStickerMedia({
+            inputBuffer: downloaded.buffer,
+            inputMime: downloaded.mime,
+            includeAudio: true,
+            packName: this.config.stickerPackName,
+            author: this.config.stickerAuthor,
+            emoji: this.config.stickerEmoji,
+            fit: this.config.stickerFit,
+            maxDurationSeconds: this.config.maxDurationSeconds,
+            ffmpegPath: this.config.ffmpegPath,
+            ffprobePath: this.config.ffprobePath,
+          });
+
+          const sentSticker = await sendConvertedSticker(sock, chatJid, converted, {
+            quoted: sentVideoMsg ?? msg,
+            ephemeralExpiration,
+            emoji: this.config.stickerEmoji,
+            logger: this.baileysLog,
+          });
+          this.rememberSentMessage(sentSticker);
+          this.stickersGenerated++;
+
+          if (sentVideoMsg) {
+            await this.safeReact(sock, sentVideoMsg, this.config.reactDone);
+          }
+        } catch (err) {
+          this.mediaLog.error(
+            { err },
+            `Social link pipeline failed (${socialUrl.platform} in ${chatJid})`
+          );
+          const targetMsg = sentVideoMsg ?? msg;
+          await this.safeReact(sock, targetMsg, this.config.reactError);
+          const detail =
+            err instanceof Error ? err.message : 'No se pudo procesar el enlace enviado';
+          await this.sendTextReply(
+            sock,
+            targetMsg,
+            sentVideoMsg
+              ? `No se pudo crear el sticker: ${detail}`
+              : `No se pudo descargar el video sin marca de agua: ${detail}`
+          );
+        }
+      });
+      return;
+    }
 
     if (!visual) return;
     if (visual.kind === 'image' && !visual.isGifPlayback && !this.config.autoStickerIncludeImages) return;
