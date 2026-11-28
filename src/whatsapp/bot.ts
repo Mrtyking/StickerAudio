@@ -4,6 +4,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidGroup,
   isJidNewsletter,
   isJidStatusBroadcast,
@@ -237,8 +238,8 @@ export class WhatsAppManager extends EventEmitter {
   async hasSavedSession(): Promise<boolean> {
     try {
       const raw = await fs.readFile(path.join(this.config.authDir, 'creds.json'), 'utf8');
-      const parsed = JSON.parse(raw) as { registered?: boolean; me?: { id?: string } };
-      return Boolean(parsed.registered || parsed.me?.id);
+      const parsed = JSON.parse(raw) as { registered?: boolean; account?: unknown };
+      return Boolean(parsed.registered || parsed.account);
     } catch {
       return false;
     }
@@ -286,10 +287,9 @@ export class WhatsAppManager extends EventEmitter {
       throw new Error('WhatsApp is already connected. Disconnect first to link another account.');
     }
     this.printTerminalQr = Boolean(options.printTerminalQr);
+    this.reconnectAttempts = 0;
     await this.teardownSocketOnly();
-    if (!(await this.hasSavedSession())) {
-      await fs.rm(this.config.authDir, { recursive: true, force: true });
-    }
+    await fs.rm(this.config.authDir, { recursive: true, force: true });
 
     const qrPromise = new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -336,12 +336,12 @@ export class WhatsAppManager extends EventEmitter {
     }
 
     this.printTerminalQr = false;
+    this.reconnectAttempts = 0;
     await this.teardownSocketOnly();
-    if (!(await this.hasSavedSession())) {
-      await fs.rm(this.config.authDir, { recursive: true, force: true });
-    }
+    await fs.rm(this.config.authDir, { recursive: true, force: true });
 
-    const sock = await this.connectInternal({ pairingPhone: sanitized });
+    // Pass empty pairingPhone so connectInternal does not trigger a duplicate requestPairingCode.
+    const sock = await this.connectInternal({ pairingPhone: '' });
     await new Promise<void>((resolve, reject) => {
       if (this.latestQr) {
         resolve();
@@ -350,7 +350,7 @@ export class WhatsAppManager extends EventEmitter {
       const timeout = setTimeout(() => {
         cleanup();
         resolve();
-      }, 2500);
+      }, 3000);
       const onQr = () => {
         cleanup();
         resolve();
@@ -369,6 +369,7 @@ export class WhatsAppManager extends EventEmitter {
     });
 
     const code = await sock.requestPairingCode(sanitized);
+    this.logger.info({ phone: `+${sanitized}` }, 'Pairing Code generado para Discord');
     this.emit('pairing-code', code);
     return code;
   }
@@ -441,9 +442,14 @@ export class WhatsAppManager extends EventEmitter {
 
     let version: [number, number, number] | undefined;
     try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest.version;
-      this.logger.info({ version }, 'Usando versión de WhatsApp Web');
+      const liveWeb = await fetchLatestWaWebVersion({});
+      if (liveWeb.isLatest) {
+        version = liveWeb.version;
+      } else {
+        const fallback = await fetchLatestBaileysVersion();
+        version = fallback.version;
+      }
+      this.logger.info({ version, live: liveWeb.isLatest }, 'Usando versión de WhatsApp Web');
     } catch (err) {
       this.logger.warn({ err }, 'No se pudo consultar la última versión de WA Web; usando versión por defecto');
     }
@@ -463,8 +469,13 @@ export class WhatsAppManager extends EventEmitter {
 
     this.currentSock = sock;
     let pairingRequested = false;
+    let credsSaveChain: Promise<void> = Promise.resolve();
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', () => {
+      credsSaveChain = credsSaveChain.then(() => saveCreds()).catch((err) => {
+        this.logger.error({ err }, 'Error guardando credenciales de WhatsApp');
+      });
+    });
 
     sock.ev.on('groups.update', (updates) => {
       for (const u of updates) {
@@ -478,6 +489,7 @@ export class WhatsAppManager extends EventEmitter {
 
       if (qr) {
         this.latestQr = qr;
+        this.logger.info('Nuevo código QR generado por WhatsApp');
         this.emit('qr', qr);
         if (this.printTerminalQr && !opts.pairingPhone) {
           this.logger.info('Escanea este código QR con WhatsApp (Dispositivos vinculados):');
@@ -519,6 +531,8 @@ export class WhatsAppManager extends EventEmitter {
         this.status = 'disconnected';
         this.connectedAt = undefined;
 
+        await credsSaveChain;
+
         if (loggedOut) {
           this.logger.error(
             `Sesión cerrada (${statusCode}). Se limpiarán las credenciales de "${this.config.authDir}".`
@@ -528,16 +542,21 @@ export class WhatsAppManager extends EventEmitter {
           return;
         }
 
-        // Only auto-reconnect if we already had credentials or were waiting to reconnect.
         const saved = await this.hasSavedSession();
-        if (!saved && this.reconnectAttempts >= 2) {
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+
+        if (!saved && !isRestartRequired && this.reconnectAttempts >= 2) {
           this.emit('closed', `status:${statusCode ?? 'unknown'}`);
           return;
         }
 
-        this.reconnectAttempts++;
-        const delayMs = Math.min(30_000, 1500 * Math.min(this.reconnectAttempts, 10));
-        this.logger.warn({ statusCode, delayMs }, 'Conexión WhatsApp cerrada; reconectando...');
+        if (!isRestartRequired) {
+          this.reconnectAttempts++;
+        }
+        const delayMs = isRestartRequired
+          ? 250
+          : Math.min(30_000, 1500 * Math.min(this.reconnectAttempts, 10));
+        this.logger.warn({ statusCode, delayMs, saved }, 'Conexión WhatsApp cerrada; reconectando...');
         this.reconnectTimer = setTimeout(() => {
           if (epoch !== this.sessionEpoch) return;
           void this.connectInternal({ pairingPhone: saved ? '' : opts.pairingPhone });
