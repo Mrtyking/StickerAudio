@@ -1,36 +1,32 @@
 # StickerAudio Bot
 
-Bot de WhatsApp + panel de control en **Discord Components V2** construido con **Baileys v7**, **discord.js v14** y **FFmpeg** para convertir videos, GIFs e imágenes en **Stickers con Sonido nativos de WhatsApp (Sound Stickers)**.
+Bot de WhatsApp + panel de control en **Discord Components V2** construido con **Baileys v7**, **discord.js v14** y **FFmpeg** para convertir videos y GIFs en **Stickers con Sonido nativos de WhatsApp (Sound Stickers)** en alta definición y sincronizados al ritmo del audio.
 
 ---
 
 ## Características
 
 - **Panel Discord Components V2 (`/setuppanel`):**
-  - Contenedor V2 en inglés con banner animado (`assets/nobody.gif`), barra lateral de color y botones integrados dentro de cada `Section`:
-    - **Generate QR Code:** genera un código **QR en 4K (`3840×3840` PNG)** efímero y se actualiza automáticamente al escanearlo.
+  - Contenedor V2 en inglés con banner animado (`assets/nobody.gif`), estado personalizado `https://nexoauth2.com/`, pie de página `by NexOAuth2` y botones integrados:
+    - **Generate QR Code:** genera un código **QR en 4K (`3840×3840` PNG)** efímero y detecta automáticamente si ya existe una sesión vinculada para evitar duplicados o spam.
     - **Pairing Code:** abre un modal para ingresar el número telefónico y entrega un código de vinculación de 8 caracteres.
-    - **Check Status:** muestra estado en vivo, sesión activa, trabajos FFmpeg, grupos/comunidades detectadas y autorizadas.
+    - **Check Status:** muestra estado en vivo, dispositivo vinculado, uptime y cola paralela de FFmpeg.
     - **Disconnect:** cierra sesión en WhatsApp y limpia las credenciales guardadas.
-- **Seguridad en Discord:**
-  - **Server Whitelist (`DISCORD_ALLOWED_GUILD_IDS`):** si el bot es añadido a cualquier servidor que no esté en la whitelist, se sale automáticamente al iniciar o al dispararse `guildCreate`.
-  - **Control por Rol (`DISCORD_ALLOWED_ROLE_ID`):** solo miembros con el rol configurado (o administradores) pueden interactuar con los botones del panel.
-- **Stickers con Sonido nativos de WhatsApp:**
-  - Convierte automáticamente cualquier video o GIF enviado en el grupo/comunidad activada con `/ready` a WebP `512×512` (`<= 950 KB`) con metadatos EXIF de WhatsApp (`sticker-pack-name`, `sticker-pack-publisher` y `sound-sha256`).
-  - Extrae y codifica la pista de audio en **Ogg/Opus** (`audio/ogg; codecs=opus`, mono, 48 kHz, `<= 950 KB`).
-  - Envía el mensaje en formato nativo `audioStickerMessage` (campo `134` → `StickerMessage` + `AudioMessage` campo `26`) y elimina automáticamente el video original del chat.
+- **Seguridad y Anti-Spam:**
+  - **Server Whitelist (`DISCORD_ALLOWED_GUILD_IDS`):** soporta uno o varios servidores autorizados de Discord simultáneamente; si el bot es añadido a un servidor no autorizado, se sale automáticamente.
+  - **Control por Rol (`DISCORD_ALLOWED_ROLE_ID`):** solo miembros con el rol configurado (o administradores) pueden usar el panel.
+  - **Detección de sesión/grupo ya vinculado:** tanto en Discord (`/setuppanel`, QR, Pairing Code) como en WhatsApp (`/ready`) detecta si ya está activo y responde sin duplicar ni reiniciar sesiones.
+- **Stickers con Sonido HD sincronizados y Multi-Grupo:**
+  - **Múltiples grupos/comunidades simultáneos:** cualquier administrador de un grupo donde esté el bot (o el owner / admins delegados con `/addadmin`) puede autorizar el grupo con `/ready`.
+  - **Para todos en el grupo autorizado:** una vez autorizado, cualquier miembro o administrador que envíe un video o GIF recibe su **Sticker con Sonido** automáticamente.
+  - **Reacción sin borrar el video:** el bot primero reacciona al video enviado (`⏳`), codifica audio + animación en paralelo, responde citando el video con el sticker HD (`512×512` `lanczos` hasta `24 fps` + audio **Ogg/Opus** `64 kbps` 48 kHz sincronizado con `PTS=0`) y actualiza la reacción (`✅`), conservando el video original en el chat.
 
 ---
 
 ## Requisitos
 
 - **Node.js** `>= 20`
-- **FFmpeg** y **FFprobe** disponibles en el `PATH` del sistema (con `libwebp_anim`, `libwebp` y `libopus`), o configurados mediante `FFMPEG_PATH` / `FFPROBE_PATH` en `.env`.
-
-```bash
-ffmpeg -version
-ffprobe -version
-```
+- **FFmpeg** y **FFprobe** en `PATH` (o descarga automática integrada con `ffmpeg-static` / `@ffprobe-installer/ffprobe`).
 
 ---
 
@@ -43,64 +39,33 @@ npm install
 cp .env.example .env
 ```
 
-En Windows PowerShell:
-
-```powershell
-Copy-Item .env.example .env
-```
-
 Configura las variables principales en `.env`:
 
 - **Discord:** `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DISCORD_ALLOWED_GUILD_IDS`, `DISCORD_ALLOWED_ROLE_ID`, `DISCORD_BANNER_PATH=./assets/nobody.gif`.
-- **WhatsApp:** `STICKER_PACK_NAME`, `STICKER_AUTHOR` (los grupos se activan con `/ready`, sin tocar el `.env`).
+- **WhatsApp:** `OWNER_JIDS`, `STICKER_PACK_NAME`, `STICKER_AUTHOR` (los grupos se autorizan en vivo con `/ready`).
 
 ---
 
-## Ejecución
+## Comandos en WhatsApp
 
-```bash
-# Modo desarrollo
-npm run dev
-
-# Compilar y ejecutar en producción
-npm run build
-npm start
-```
-
-### Uso en Discord
-
-1. Invita el bot al servidor autorizado (`DISCORD_ALLOWED_GUILD_IDS`, solo necesita permisos para enviar mensajes, adjuntar archivos y usar comandos slash; no requiere *Privileged Intents*).
-2. Un administrador ejecuta `/setuppanel` en el canal donde quedará el panel permanente.
-3. Los usuarios con el rol `DISCORD_ALLOWED_ROLE_ID` pueden pulsar **Generate QR Code** (4K) o **Pairing Code** para vincular WhatsApp.
-4. Una vez conectado, ve al grupo de WhatsApp donde quieras usar el bot y escribe **`/ready`** (ver abajo). No hace falta copiar IDs ni tocar el `.env`.
-
-### Activar un grupo con `/ready`
-
-- Escribe `/ready` dentro del grupo (o de la comunidad) desde **tu cuenta vinculada** (o un número de `OWNER_JIDS`). Nadie más puede activarlo.
-- El grupo queda en la whitelist y se guarda en `data/group-settings.json`.
-- `/unready` lo desactiva. Fuera de los grupos activados el bot no responde.
-- Si lo ejecutas en la comunidad padre, quedan activados todos sus subgrupos.
-- En Discord, `/wagroup list` (o **Check Status**) muestra los grupos activados.
-
-### Comandos en WhatsApp
-
-La conversión de videos y GIFs es **100% automática** (sin comandos). Al generar el sticker, el bot elimina automáticamente el video original para mantener el grupo limpio (asegúrate de darle rol de **Administrador del grupo** a la cuenta del bot para que pueda borrar los videos de otros miembros).
+La conversión de videos y GIFs en grupos autorizados es **100% automática** para todos los participantes del grupo (miembros y administradores), conservando el video original.
 
 | Comando | Descripción |
 |---|---|
-| `/ready` | Activa el grupo (o comunidad) actual en la whitelist (solo owner / cuenta vinculada). |
-| `/unready` | Desactiva el grupo actual (solo owner / cuenta vinculada). |
-| `/ayuda` | Muestra las reglas del grupo y los límites máximos de duración y peso del video. |
+| `/ready` | Autoriza el grupo o comunidad actual (cualquier **Admin del grupo**, owner o admin del bot). Si ya está vinculado, avisa sin duplicar. |
+| `/unready` | Desactiva el grupo o comunidad actual (Admin del grupo, owner o admin del bot). |
+| `/addadmin` | Otorga permisos de admin del bot a otro usuario respondiendo a su mensaje o indicando su número (solo owner / admins del bot). |
+| `/deladmin` | Revoca permisos de admin del bot a un usuario (solo owner / admins del bot). |
+| `/ayuda` | Muestra la guía de uso y el límite máximo de duración por video (`15s` por defecto). |
 
 ---
 
-## Despliegue en Veltramon (vía repositorio)
+## Despliegue en Veltramon
 
-1. Conecta el repositorio `Mrtyking/StickerAudio` (rama `main`) en tu bot de Veltramon.
-2. Comandos: **install** `npm install --ignore-scripts` · **start** `npm run start` (ejecuta TypeScript directo con tsx; no necesita build). También puedes usar el `Dockerfile` incluido.
-3. **No subas el `.env`** (está en `.gitignore`). Carga las variables en el panel de Veltramon: `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_ALLOWED_GUILD_IDS`, `DISCORD_ALLOWED_ROLE_ID`, etc. (ver `.env.example`).
-4. Si el host no tiene FFmpeg, el bot usa automáticamente los binarios incluidos (`@ffmpeg-installer/ffmpeg` / `@ffprobe-installer/ffprobe`, que funcionan aunque la instalación use `--ignore-scripts`).
-5. Mantén `auth_info/` y `data/` en almacenamiento persistente para no perder la sesión de WhatsApp en cada reinicio.
+1. Conecta el repositorio `Mrtyking/StickerAudio` (rama `main`) en Veltramon.
+2. Comandos: **install** `npm install --ignore-scripts` · **start** `npm run start` (ejecuta directo con `tsx src/index.ts` y descarga `ffmpeg-static` bajo demanda si el contenedor no trae `ffmpeg`).
+3. Carga las variables de entorno en el panel de Veltramon (nunca subas `.env` al repositorio).
+4. Para aplicar nuevos commits de GitHub en Veltramon, usa **Reinstall / Redeploy** (un simple *Restart* reutiliza el código en caché).
 
 ## Scripts y pruebas
 

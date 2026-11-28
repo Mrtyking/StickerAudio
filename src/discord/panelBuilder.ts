@@ -53,7 +53,7 @@ export function buildMainPanelContainer(
           '',
           '`SESSION` **Permanent Connection** — Link your WhatsApp account in high-definition 4K QR or with an 8-character pairing code and keep the session active 24/7.',
           '',
-          '`STICKERS` **Automatic Conversion** — Run `/ready` inside your WhatsApp group or community. Any video or GIF sent is automatically converted into a native Sound Sticker and cleaned up.',
+          '`STICKERS` **Automatic Conversion** — Run `/ready` as group admin inside any WhatsApp group where the bot is present. Every video or GIF sent is converted into a synchronized HD Sound Sticker.',
         ].join('\n')
       )
     )

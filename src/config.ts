@@ -71,6 +71,14 @@ function parseCsv(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
+function parseReaction(value: string | undefined, fallback: string): string {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (['none', 'off', 'false', '0'].includes(trimmed.toLowerCase())) return '';
+  return trimmed;
+}
+
 /** Normalizes a group or community JID so bare numeric IDs work with @g.us. */
 export function normalizeGroupJid(raw: string): string {
   const trimmed = raw.trim();
@@ -102,17 +110,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ownerUsers: new Set(parseCsv(env.OWNER_JIDS).map(normalizeUserIdentifier).filter(Boolean)),
     autoStickerIncludeImages: parseBool(env.AUTO_STICKER_INCLUDE_IMAGES, false),
     processOwnMessages: parseBool(env.PROCESS_OWN_MESSAGES, true),
-    deleteSourceMessage: parseBool(env.DELETE_SOURCE_MESSAGE, true),
+    deleteSourceMessage: parseBool(env.AUTO_DELETE_VIDEO, false),
     commandPrefixes: prefixes.length > 0 ? prefixes : ['/', '#', '!'],
     stickerPackName: (env.STICKER_PACK_NAME ?? 'StickerAudio').trim() || 'StickerAudio',
     stickerAuthor: (env.STICKER_AUTHOR ?? 'Mrtyking').trim() || 'Mrtyking',
     stickerEmoji: (env.STICKER_EMOJI ?? '').trim(),
     stickerFit,
     maxDurationSeconds: parsePositiveInt(env.MAX_DURATION_SECONDS, 15, 1, 120),
-    reactProcessing: (env.REACT_PROCESSING ?? '').trim(),
-    reactDone: (env.REACT_DONE ?? '').trim(),
-    reactError: (env.REACT_ERROR ?? '').trim(),
-    maxConcurrentJobs: parsePositiveInt(env.MAX_CONCURRENT_JOBS, 2, 1, 8),
+    reactProcessing: parseReaction(env.REACT_PROCESSING, '\u23f3'),
+    reactDone: parseReaction(env.REACT_DONE, '\u2705'),
+    reactError: parseReaction(env.REACT_ERROR, '\u274c'),
+    maxConcurrentJobs: parsePositiveInt(env.MAX_CONCURRENT_JOBS, 4, 1, 12),
     ffmpegPath: env.FFMPEG_PATH?.trim() || 'ffmpeg',
     ffprobePath: env.FFPROBE_PATH?.trim() || 'ffprobe',
     logLevel: env.LOG_LEVEL?.trim() || 'info',

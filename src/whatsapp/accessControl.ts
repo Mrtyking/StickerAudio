@@ -5,7 +5,9 @@ import type { GroupSettingsStore } from './groupSettings.js';
 export type ParsedCommand =
   | { kind: 'ready' }
   | { kind: 'unready' }
-  | { kind: 'help' };
+  | { kind: 'help' }
+  | { kind: 'add_admin'; target?: string }
+  | { kind: 'del_admin'; target?: string };
 
 export function parseBotCommand(text: string, prefixes: string[]): ParsedCommand | undefined {
   const trimmed = text.trim();
@@ -17,7 +19,9 @@ export function parseBotCommand(text: string, prefixes: string[]): ParsedCommand
   const body = trimmed.slice(prefix.length).trim();
   if (!body) return undefined;
 
-  const cmd = (body.split(/\s+/)[0] ?? '').toLowerCase();
+  const parts = body.split(/\s+/);
+  const cmd = (parts[0] ?? '').toLowerCase();
+  const arg = parts[1]?.replace(/^@/, '').trim();
 
   if (cmd === 'ready') {
     return { kind: 'ready' };
@@ -28,24 +32,43 @@ export function parseBotCommand(text: string, prefixes: string[]): ParsedCommand
   if (['ayuda', 'help', 'info', 'reglas'].includes(cmd)) {
     return { kind: 'help' };
   }
+  if (['addadmin', 'admin'].includes(cmd)) {
+    return { kind: 'add_admin', target: arg };
+  }
+  if (['deladmin', 'removeadmin', 'unadmin'].includes(cmd)) {
+    return { kind: 'del_admin', target: arg };
+  }
   return undefined;
 }
 
-export function isOwnerSender(msg: WAMessage, config: AppConfig): boolean {
+export function isOwnerSender(
+  msg: WAMessage,
+  config: AppConfig,
+  store?: GroupSettingsStore
+): boolean {
   if (msg.key.fromMe) return true;
-  const candidates = [msg.key.participant, msg.key.participantAlt, msg.key.remoteJid, msg.key.remoteJidAlt]
+  const candidates = [
+    msg.key.participant,
+    msg.key.participantAlt,
+    msg.key.remoteJid,
+    msg.key.remoteJidAlt,
+  ]
     .filter((v): v is string => Boolean(v))
-    .map(normalizeUserIdentifier);
+    .map(normalizeUserIdentifier)
+    .filter(Boolean);
 
-  return candidates.some((id) => config.ownerUsers.has(id));
+  return candidates.some(
+    (id) => config.ownerUsers.has(id) || Boolean(store?.getBotAdmins().has(id))
+  );
 }
 
 export function isGroupAdminSender(
   msg: WAMessage,
   metadata: GroupMetadata | undefined,
-  config: AppConfig
+  config: AppConfig,
+  store?: GroupSettingsStore
 ): boolean {
-  if (isOwnerSender(msg, config)) return true;
+  if (isOwnerSender(msg, config, store)) return true;
   if (!metadata) return false;
 
   const senderIds = new Set(
@@ -59,12 +82,14 @@ export function isGroupAdminSender(
   return metadata.participants.some((p) => {
     const isAdmin = p.isAdmin || p.isSuperAdmin || p.admin === 'admin' || p.admin === 'superadmin';
     if (!isAdmin) return false;
-    const pIds = [p.id, p.phoneNumber, p.lid].filter((v): v is string => Boolean(v)).map(normalizeUserIdentifier);
+    const pIds = [p.id, p.phoneNumber, p.lid]
+      .filter((v): v is string => Boolean(v))
+      .map(normalizeUserIdentifier);
     return pIds.some((id) => senderIds.has(id));
   });
 }
 
-/** A group is authorized only after the bot owner ran /ready in it (stored in the settings store). */
+/** A group is authorized once a group admin or bot owner ran /ready in it. */
 export function isAuthorizedGroup(
   chatJid: string,
   metadata: GroupMetadata | undefined,

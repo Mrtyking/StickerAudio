@@ -1,11 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { normalizeGroupJid } from '../config.js';
+import { normalizeGroupJid, normalizeUserIdentifier } from '../config.js';
 
 interface PersistedSettingsFile {
   autoSticker?: Record<string, boolean>;
   allowedGroups?: string[];
   allowedCommunities?: string[];
+  botAdmins?: string[];
 }
 
 export class GroupSettingsStore {
@@ -13,6 +14,7 @@ export class GroupSettingsStore {
   private autoOverrides: Record<string, boolean> = {};
   private extraAllowedGroups = new Set<string>();
   private extraAllowedCommunities = new Set<string>();
+  private extraBotAdmins = new Set<string>();
 
   constructor(dataDir: string) {
     this.filePath = path.join(dataDir, 'group-settings.json');
@@ -25,7 +27,6 @@ export class GroupSettingsStore {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
 
       const obj = parsed as PersistedSettingsFile & Record<string, unknown>;
-      // Support both new structured format and legacy flat boolean map.
       if (obj.autoSticker && typeof obj.autoSticker === 'object') {
         for (const [k, v] of Object.entries(obj.autoSticker)) {
           if (typeof v === 'boolean') this.autoOverrides[k.toLowerCase()] = v;
@@ -50,6 +51,12 @@ export class GroupSettingsStore {
           }
         }
       }
+      if (Array.isArray(obj.botAdmins)) {
+        for (const a of obj.botAdmins) {
+          const norm = normalizeUserIdentifier(String(a ?? ''));
+          if (norm) this.extraBotAdmins.add(norm);
+        }
+      }
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'ENOENT') {
@@ -64,8 +71,11 @@ export class GroupSettingsStore {
       autoSticker: this.autoOverrides,
       allowedGroups: Array.from(this.extraAllowedGroups),
       allowedCommunities: Array.from(this.extraAllowedCommunities),
+      botAdmins: Array.from(this.extraBotAdmins),
     };
-    await fs.writeFile(this.filePath, JSON.stringify(data, null, 2), 'utf8');
+    const tmpPath = `${this.filePath}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    await fs.rename(tmpPath, this.filePath);
   }
 
   isAutoStickerEnabled(groupJid: string, defaultEnabled: boolean): boolean {
@@ -87,6 +97,26 @@ export class GroupSettingsStore {
 
   getRuntimeAllowedCommunities(): ReadonlySet<string> {
     return this.extraAllowedCommunities;
+  }
+
+  getBotAdmins(): ReadonlySet<string> {
+    return this.extraBotAdmins;
+  }
+
+  async addBotAdmin(userIdOrJid: string): Promise<string> {
+    const norm = normalizeUserIdentifier(userIdOrJid);
+    if (norm) {
+      this.extraBotAdmins.add(norm);
+      await this.persist();
+    }
+    return norm;
+  }
+
+  async removeBotAdmin(userIdOrJid: string): Promise<boolean> {
+    const norm = normalizeUserIdentifier(userIdOrJid);
+    const removed = this.extraBotAdmins.delete(norm);
+    if (removed) await this.persist();
+    return removed;
   }
 
   async addAllowedGroup(groupJid: string): Promise<string> {

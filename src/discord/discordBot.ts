@@ -135,6 +135,16 @@ export async function startDiscordBot(
   waManager: WhatsAppManager
 ): Promise<Client> {
   const logger = waManager.logger;
+  const userCooldowns = new Map<string, number>();
+
+  function isUserCoolingDown(userId: string, ms = 2500): boolean {
+    const now = Date.now();
+    const prev = userCooldowns.get(userId) ?? 0;
+    if (now - prev < ms) return true;
+    userCooldowns.set(userId, now);
+    return false;
+  }
+
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
     presence: {
@@ -213,6 +223,30 @@ export async function startDiscordBot(
     }
 
     await interaction.deferReply({ flags: V2_EPHEMERAL_FLAGS });
+
+    // Prevent duplicate panel spam if an active panel already exists in recent channel messages.
+    if ('messages' in chosenChannel && chosenChannel.messages) {
+      try {
+        const recent = await chosenChannel.messages.fetch({ limit: 15 });
+        const existingPanel = recent.find(
+          (m) =>
+            m.author.id === client.user?.id &&
+            m.flags.has(MessageFlags.IsComponentsV2) &&
+            JSON.stringify(m.components).includes(PANEL_BUTTON_IDS.QR)
+        );
+        if (existingPanel) {
+          await replyNotice(
+            interaction,
+            'Panel Already Active',
+            `A sync panel is already active in <#${chosenChannel.id}>. Delete the existing panel message first if you want to deploy a new one.`,
+            0xfee75c
+          );
+          return;
+        }
+      } catch {
+        // Ignore if bot lacks ReadMessageHistory permission in target channel.
+      }
+    }
 
     const hasBanner = await checkFileExists(config.discordBannerPath);
     const files = hasBanner
@@ -417,6 +451,27 @@ export async function startDiscordBot(
         }
 
         if (interaction.customId === PANEL_BUTTON_IDS.QR) {
+          if (isUserCoolingDown(`qr:${interaction.user.id}`)) {
+            await replyNotice(
+              interaction,
+              'Please Wait',
+              'Wait a moment before requesting another QR code.',
+              0xfee75c
+            );
+            return;
+          }
+
+          const snapshot = await waManager.getStatusSnapshot();
+          if (snapshot.status === 'connected') {
+            await replyNotice(
+              interaction,
+              'Already Linked',
+              `A WhatsApp session is already linked and active (\`${snapshot.userId ?? 'connected'}\`). Click **Disconnect** first if you want to link another device.`,
+              0xfee75c
+            );
+            return;
+          }
+
           await interaction.deferReply({ flags: V2_EPHEMERAL_FLAGS });
           try {
             const qrString = await waManager.startQrSession();
@@ -439,8 +494,8 @@ export async function startDiscordBot(
           if (snapshot.status === 'connected') {
             await replyNotice(
               interaction,
-              'Already Connected',
-              `WhatsApp is already linked as \`${snapshot.userId ?? 'unknown'}\`. Use **Disconnect** first to link another account.`,
+              'Already Linked',
+              `A WhatsApp session is already linked and active (\`${snapshot.userId ?? 'connected'}\`). Click **Disconnect** first if you want to link another device.`,
               0xfee75c
             );
             return;
@@ -495,6 +550,27 @@ export async function startDiscordBot(
             'Access Restricted',
             'You do not have the required role to use this panel.',
             0xed4245
+          );
+          return;
+        }
+
+        if (isUserCoolingDown(`pair:${interaction.user.id}`)) {
+          await replyNotice(
+            interaction,
+            'Please Wait',
+            'Wait a moment before requesting another pairing code.',
+            0xfee75c
+          );
+          return;
+        }
+
+        const snapshot = await waManager.getStatusSnapshot();
+        if (snapshot.status === 'connected') {
+          await replyNotice(
+            interaction,
+            'Already Linked',
+            `A WhatsApp session is already linked and active (\`${snapshot.userId ?? 'connected'}\`). Click **Disconnect** first if you want to link another device.`,
+            0xfee75c
           );
           return;
         }

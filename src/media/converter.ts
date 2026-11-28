@@ -20,6 +20,8 @@ export interface MediaProbeResult {
   width: number;
   height: number;
   durationSec: number;
+  videoDurationSec: number;
+  audioDurationSec: number;
   formatName: string;
 }
 
@@ -47,20 +49,21 @@ export interface ConvertedStickerMedia {
 }
 
 interface WebpPreset {
-  side: number;
+  scaleSide: number;
   fps: number;
   quality: number;
 }
 
+// High-definition smooth 512x512 presets utilizing WhatsApp's ~950 KB sticker budget.
 const WEBP_PRESETS: WebpPreset[] = [
-  { side: 512, fps: 15, quality: 75 },
-  { side: 384, fps: 15, quality: 65 },
-  { side: 320, fps: 12, quality: 60 },
-  { side: 256, fps: 12, quality: 55 },
-  { side: 256, fps: 10, quality: 45 },
-  { side: 192, fps: 10, quality: 40 },
-  { side: 160, fps: 8, quality: 35 },
-  { side: 128, fps: 8, quality: 30 },
+  { scaleSide: 512, fps: 24, quality: 82 },
+  { scaleSide: 512, fps: 20, quality: 75 },
+  { scaleSide: 512, fps: 16, quality: 66 },
+  { scaleSide: 512, fps: 14, quality: 56 },
+  { scaleSide: 512, fps: 12, quality: 46 },
+  { scaleSide: 512, fps: 10, quality: 36 },
+  { scaleSide: 384, fps: 10, quality: 34 },
+  { scaleSide: 320, fps: 10, quality: 30 },
 ];
 
 interface FfprobeStream {
@@ -92,11 +95,13 @@ function guessExtension(mime?: string): string {
   return 'mp4';
 }
 
-function buildScaleFilter(side: number, fit: StickerFit): string {
-  if (fit === 'cover') {
-    return `scale=w=${side}:h=${side}:force_original_aspect_ratio=increase,crop=${side}:${side},format=rgba`;
-  }
-  return `scale=w=${side}:h=${side}:force_original_aspect_ratio=decrease,pad=${side}:${side}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba`;
+function buildScaleFilter(scaleSide: number, fit: StickerFit): string {
+  const base =
+    fit === 'cover'
+      ? `scale=w=${scaleSide}:h=${scaleSide}:force_original_aspect_ratio=increase:flags=lanczos,crop=${scaleSide}:${scaleSide}`
+      : `scale=w=${scaleSide}:h=${scaleSide}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${scaleSide}:${scaleSide}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+  const finalCanvas = scaleSide === 512 ? base : `${base},scale=512:512:flags=lanczos`;
+  return `${finalCanvas},format=rgba`;
 }
 
 export async function probeMedia(filePath: string, ffprobePath = 'ffprobe'): Promise<MediaProbeResult> {
@@ -112,16 +117,18 @@ export async function probeMedia(filePath: string, ffprobePath = 'ffprobe'): Pro
   const audioStream = streams.find((s) => s.codec_type === 'audio');
   const formatName = (data.format?.format_name ?? '').toLowerCase();
 
-  const rawDuration =
-    Number.parseFloat(videoStream?.duration ?? '') ||
-    Number.parseFloat(audioStream?.duration ?? '') ||
-    Number.parseFloat(data.format?.duration ?? '') ||
-    0;
+  const videoDurationSec = Number.parseFloat(videoStream?.duration ?? '') || 0;
+  const audioDurationSec = Number.parseFloat(audioStream?.duration ?? '') || 0;
+  const formatDurationSec = Number.parseFloat(data.format?.duration ?? '') || 0;
+  const rawDuration = videoDurationSec || audioDurationSec || formatDurationSec || 0;
 
   const isStaticImageCodec = ['mjpeg', 'png', 'bmp', 'tiff'].includes(videoStream?.codec_name ?? '');
   const isImage =
     Boolean(videoStream) &&
-    (isStaticImageCodec || formatName.includes('image2') || formatName.includes('png_pipe') || formatName.includes('jpeg_pipe')) &&
+    (isStaticImageCodec ||
+      formatName.includes('image2') ||
+      formatName.includes('png_pipe') ||
+      formatName.includes('jpeg_pipe')) &&
     rawDuration <= 0.1;
 
   return {
@@ -131,6 +138,8 @@ export async function probeMedia(filePath: string, ffprobePath = 'ffprobe'): Pro
     width: videoStream?.width ?? 512,
     height: videoStream?.height ?? 512,
     durationSec: Number.isFinite(rawDuration) ? rawDuration : 0,
+    videoDurationSec: Number.isFinite(videoDurationSec) ? videoDurationSec : 0,
+    audioDurationSec: Number.isFinite(audioDurationSec) ? audioDurationSec : 0,
     formatName,
   };
 }
@@ -141,9 +150,13 @@ async function encodeOggOpus(
   durationSec: number,
   ffmpegPath: string
 ): Promise<{ oggBuffer: Buffer; seconds: number }> {
-  const safeDuration = Math.max(1, durationSec);
-  const idealBitrate = Math.max(12_000, Math.min(32_000, Math.floor((880_000 * 8) / safeDuration)));
-  const bitrates = Array.from(new Set([idealBitrate, 24_000, 16_000, 12_000])).sort((a, b) => b - a);
+  const safeDuration = Math.max(0.5, durationSec);
+  const durStr = safeDuration.toFixed(3);
+  // High-clarity 64 kbps 48 kHz Opus for crisp music/vocals locked to exact visual duration.
+  const idealBitrate = Math.max(16_000, Math.min(64_000, Math.floor((880_000 * 8) / safeDuration)));
+  const bitrates = Array.from(new Set([idealBitrate, 48_000, 32_000, 20_000, 14_000])).sort(
+    (a, b) => b - a
+  );
 
   for (const bitrate of bitrates) {
     await execFileAsync(
@@ -155,7 +168,7 @@ async function encodeOggOpus(
         '-i',
         inputPath,
         '-t',
-        safeDuration.toFixed(3),
+        durStr,
         '-vn',
         '-sn',
         '-dn',
@@ -163,6 +176,8 @@ async function encodeOggOpus(
         '0:a:0',
         '-map_metadata',
         '-1',
+        '-af',
+        `aresample=async=1:first_pts=0,apad=whole_dur=${durStr}`,
         '-c:a',
         'libopus',
         '-ac',
@@ -173,6 +188,8 @@ async function encodeOggOpus(
         String(bitrate),
         '-vbr',
         'on',
+        '-compression_level',
+        '10',
         '-application',
         'audio',
         outPath,
@@ -189,29 +206,34 @@ async function encodeOggOpus(
   throw new Error('No se pudo comprimir el audio por debajo de 1 MB para WhatsApp');
 }
 
-async function encodeAnimatedWebp(
+async function encodeRawAnimatedWebp(
   inputPath: string,
   outPath: string,
   durationSec: number,
   fit: StickerFit,
-  ffmpegPath: string,
-  exifOptions: { packName: string; author: string; emoji: string; soundSha256?: string }
-): Promise<{ webpBuffer: Buffer; side: number }> {
-  const startIdx = durationSec <= 5 ? 0 : durationSec <= 10 ? 1 : 3;
+  ffmpegPath: string
+): Promise<{ rawWebp: Buffer; side: number }> {
+  const safeDuration = Math.max(0.5, durationSec);
+  const durStr = safeDuration.toFixed(3);
+  const startIdx = safeDuration <= 5 ? 0 : safeDuration <= 9 ? 1 : safeDuration <= 12 ? 2 : 3;
+  const maxRawBytes = MAX_STICKER_BYTES - 512;
 
   for (let i = startIdx; i < WEBP_PRESETS.length; i++) {
     const preset = WEBP_PRESETS[i]!;
-    const vf = `fps=${preset.fps},${buildScaleFilter(preset.side, fit)}`;
+    // Reset PTS to 0 and pace frames evenly so animation stays locked in rhythm with the audio track.
+    const vf = `setpts=PTS-STARTPTS,fps=${preset.fps}:round=near,${buildScaleFilter(preset.scaleSide, fit)}`;
     await execFileAsync(
       ffmpegPath,
       [
         '-y',
         '-v',
         'error',
+        '-threads',
+        '0',
         '-i',
         inputPath,
         '-t',
-        Math.max(0.5, durationSec).toFixed(3),
+        durStr,
         '-vf',
         vf,
         '-c:v',
@@ -219,7 +241,7 @@ async function encodeAnimatedWebp(
         '-lossless',
         '0',
         '-compression_level',
-        '4',
+        '3',
         '-q:v',
         String(preset.quality),
         '-loop',
@@ -231,31 +253,25 @@ async function encodeAnimatedWebp(
     );
 
     const rawWebp = await fs.readFile(outPath);
-    const tagged = attachWhatsAppStickerExif(rawWebp, {
-      packName: exifOptions.packName,
-      author: exifOptions.author,
-      emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
-      soundSha256: exifOptions.soundSha256,
-    });
-    if (tagged.length <= MAX_STICKER_BYTES) {
-      return { webpBuffer: tagged, side: preset.side };
+    if (rawWebp.length <= maxRawBytes) {
+      return { rawWebp, side: 512 };
     }
   }
 
   throw new Error('El video es demasiado pesado para ajustarse al límite de 1 MB por sticker');
 }
 
-async function encodeStaticWebp(
+async function encodeRawStaticWebp(
   inputPath: string,
   outPath: string,
   fit: StickerFit,
   ffmpegPath: string,
-  exifOptions: { packName: string; author: string; emoji: string; soundSha256?: string },
   forceAnimatedForSound: boolean,
   audioDurationSec: number
-): Promise<{ webpBuffer: Buffer; isAnimated: boolean }> {
+): Promise<{ rawWebp: Buffer; isAnimated: boolean }> {
+  const maxRawBytes = MAX_STICKER_BYTES - 512;
+
   if (forceAnimatedForSound) {
-    // WhatsApp sound stickers on mobile expect an animated WebP container.
     const loopDur = Math.max(1, Math.min(3, audioDurationSec));
     const vf = `loop=loop=-1:size=1:start=0,fps=4,${buildScaleFilter(512, fit)}`;
     await execFileAsync(
@@ -264,6 +280,8 @@ async function encodeStaticWebp(
         '-y',
         '-v',
         'error',
+        '-threads',
+        '0',
         '-i',
         inputPath,
         '-t',
@@ -275,9 +293,9 @@ async function encodeStaticWebp(
         '-lossless',
         '0',
         '-compression_level',
-        '4',
+        '2',
         '-q:v',
-        '75',
+        '78',
         '-loop',
         '0',
         '-an',
@@ -286,18 +304,12 @@ async function encodeStaticWebp(
       { timeout: FFMPEG_TIMEOUT_MS }
     );
     const rawWebp = await fs.readFile(outPath);
-    const tagged = attachWhatsAppStickerExif(rawWebp, {
-      packName: exifOptions.packName,
-      author: exifOptions.author,
-      emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
-      soundSha256: exifOptions.soundSha256,
-    });
-    if (tagged.length <= MAX_STICKER_BYTES) {
-      return { webpBuffer: tagged, isAnimated: true };
+    if (rawWebp.length <= maxRawBytes) {
+      return { rawWebp, isAnimated: true };
     }
   }
 
-  for (const quality of [80, 65, 50, 35]) {
+  for (const quality of [85, 70, 55, 40]) {
     await execFileAsync(
       ffmpegPath,
       [
@@ -315,7 +327,7 @@ async function encodeStaticWebp(
         '-lossless',
         '0',
         '-compression_level',
-        '4',
+        '3',
         '-q:v',
         String(quality),
         '-an',
@@ -325,14 +337,8 @@ async function encodeStaticWebp(
     );
 
     const rawWebp = await fs.readFile(outPath);
-    const tagged = attachWhatsAppStickerExif(rawWebp, {
-      packName: exifOptions.packName,
-      author: exifOptions.author,
-      emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
-      soundSha256: exifOptions.soundSha256,
-    });
-    if (tagged.length <= MAX_STICKER_BYTES) {
-      return { webpBuffer: tagged, isAnimated: false };
+    if (rawWebp.length <= maxRawBytes) {
+      return { rawWebp, isAnimated: false };
     }
   }
 
@@ -340,8 +346,8 @@ async function encodeStaticWebp(
 }
 
 /**
- * Converts a video, GIF, image, or existing WebP into a WhatsApp-compliant sticker
- * (plus Ogg/Opus audio track and sound-sha256 EXIF linkage when audio is present).
+ * Converts a video, GIF, image, or existing WebP into a high-definition WhatsApp sticker
+ * with synchronized Ogg/Opus audio, running both FFmpeg pipelines in parallel.
  */
 export async function convertToStickerMedia(options: ConvertStickerOptions): Promise<ConvertedStickerMedia> {
   const ffmpegPath = options.ffmpegPath || 'ffmpeg';
@@ -351,121 +357,111 @@ export async function convertToStickerMedia(options: ConvertStickerOptions): Pro
   try {
     const inputExt = guessExtension(options.inputMime);
     const inputPath = path.join(tmpDir, `input.${inputExt}`);
-    await fs.writeFile(inputPath, options.inputBuffer);
+    const writeTasks: Array<Promise<unknown>> = [fs.writeFile(inputPath, options.inputBuffer)];
 
     let extAudioPath: string | undefined;
-    let extAudioProbe: MediaProbeResult | undefined;
     if (options.externalAudioBuffer) {
       extAudioPath = path.join(tmpDir, 'external-audio.bin');
-      await fs.writeFile(extAudioPath, options.externalAudioBuffer);
-      extAudioProbe = await probeMedia(extAudioPath, ffprobePath);
+      writeTasks.push(fs.writeFile(extAudioPath, options.externalAudioBuffer));
     }
+    await Promise.all(writeTasks);
 
     const isInputWebp = options.inputMime?.toLowerCase().includes('webp') ?? false;
-    const probe = isInputWebp
-      ? {
-          hasVideo: true,
-          hasAudio: false,
-          isImage: !isAnimatedWebpBuffer(options.inputBuffer),
-          width: 512,
-          height: 512,
-          durationSec: 0,
-          formatName: 'webp',
-        }
-      : await probeMedia(inputPath, ffprobePath);
+    const [probe, extAudioProbe] = await Promise.all([
+      isInputWebp
+        ? Promise.resolve<MediaProbeResult>({
+            hasVideo: true,
+            hasAudio: false,
+            isImage: !isAnimatedWebpBuffer(options.inputBuffer),
+            width: 512,
+            height: 512,
+            durationSec: 0,
+            videoDurationSec: 0,
+            audioDurationSec: 0,
+            formatName: 'webp',
+          })
+        : probeMedia(inputPath, ffprobePath),
+      extAudioPath ? probeMedia(extAudioPath, ffprobePath) : Promise.resolve(undefined),
+    ]);
 
-    let oggBuffer: Buffer | undefined;
-    let audioDurationSeconds: number | undefined;
-    let soundSha256: string | undefined;
-
-    if (options.includeAudio) {
-      const audioSourcePath = extAudioProbe?.hasAudio
+    const audioSourcePath = options.includeAudio
+      ? extAudioProbe?.hasAudio
         ? extAudioPath
         : probe.hasAudio
           ? inputPath
-          : undefined;
-      const sourceDuration = extAudioProbe?.hasAudio
-        ? extAudioProbe.durationSec
+          : undefined
+      : undefined;
+
+    // Lock visual and audio durations together when derived from the same video so rhythm stays synchronized.
+    const sameSourceSyncDur =
+      !extAudioProbe?.hasAudio && probe.videoDurationSec > 0
+        ? probe.videoDurationSec
         : probe.durationSec;
-
-      if (audioSourcePath) {
-        const clampedAudioDur = Math.min(
-          options.maxDurationSeconds,
-          sourceDuration > 0 ? sourceDuration : options.maxDurationSeconds
-        );
-        const oggPath = path.join(tmpDir, 'audio.ogg');
-        const audioRes = await encodeOggOpus(audioSourcePath, oggPath, clampedAudioDur, ffmpegPath);
-        oggBuffer = audioRes.oggBuffer;
-        audioDurationSeconds = audioRes.seconds;
-        soundSha256 = crypto.createHash('sha256').update(oggBuffer).digest('base64');
-      }
-    }
-
-    const exifOptions = {
-      packName: options.packName,
-      author: options.author,
-      emoji: options.emoji,
-      soundSha256,
-    };
-
-    if (isInputWebp && options.inputBuffer.length <= MAX_STICKER_BYTES - 512) {
-      const tagged = attachWhatsAppStickerExif(options.inputBuffer, {
-        packName: exifOptions.packName,
-        author: exifOptions.author,
-        emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
-        soundSha256,
-      });
-      return {
-        webpBuffer: tagged,
-        oggBuffer,
-        audioDurationSeconds,
-        isAnimated: isAnimatedWebpBuffer(tagged),
-        width: 512,
-        height: 512,
-      };
-    }
-
-    const outWebpPath = path.join(tmpDir, 'sticker.webp');
-    if (probe.isImage) {
-      const staticRes = await encodeStaticWebp(
-        inputPath,
-        outWebpPath,
-        options.fit,
-        ffmpegPath,
-        exifOptions,
-        Boolean(oggBuffer),
-        audioDurationSeconds ?? 3
-      );
-      return {
-        webpBuffer: staticRes.webpBuffer,
-        oggBuffer,
-        audioDurationSeconds,
-        isAnimated: staticRes.isAnimated,
-        width: 512,
-        height: 512,
-      };
-    }
 
     const clampedVisualDur = Math.min(
       options.maxDurationSeconds,
-      probe.durationSec > 0 ? probe.durationSec : options.maxDurationSeconds
-    );
-    const animRes = await encodeAnimatedWebp(
-      inputPath,
-      outWebpPath,
-      clampedVisualDur,
-      options.fit,
-      ffmpegPath,
-      exifOptions
+      sameSourceSyncDur > 0 ? sameSourceSyncDur : options.maxDurationSeconds
     );
 
+    const rawAudioDur = extAudioProbe?.hasAudio ? extAudioProbe.durationSec : sameSourceSyncDur;
+    const clampedAudioDur = Math.min(
+      options.maxDurationSeconds,
+      rawAudioDur > 0 ? rawAudioDur : clampedVisualDur
+    );
+
+    const oggPath = path.join(tmpDir, 'audio.ogg');
+    const outWebpPath = path.join(tmpDir, 'sticker.webp');
+
+    const audioTask = audioSourcePath
+      ? encodeOggOpus(audioSourcePath, oggPath, clampedAudioDur, ffmpegPath)
+      : Promise.resolve(undefined);
+
+    const visualTask: Promise<{ rawWebp: Buffer; side: number; isAnimated: boolean }> =
+      isInputWebp && options.inputBuffer.length <= MAX_STICKER_BYTES - 512
+        ? Promise.resolve({
+            rawWebp: options.inputBuffer,
+            side: 512,
+            isAnimated: isAnimatedWebpBuffer(options.inputBuffer),
+          })
+        : probe.isImage
+          ? encodeRawStaticWebp(
+              inputPath,
+              outWebpPath,
+              options.fit,
+              ffmpegPath,
+              Boolean(audioSourcePath),
+              clampedAudioDur
+            ).then((r) => ({ rawWebp: r.rawWebp, side: 512, isAnimated: r.isAnimated }))
+          : encodeRawAnimatedWebp(
+              inputPath,
+              outWebpPath,
+              clampedVisualDur,
+              options.fit,
+              ffmpegPath
+            ).then((r) => ({ rawWebp: r.rawWebp, side: r.side, isAnimated: true }));
+
+    const [audioRes, visualRes] = await Promise.all([audioTask, visualTask]);
+
+    const oggBuffer = audioRes?.oggBuffer;
+    const audioDurationSeconds = audioRes?.seconds;
+    const soundSha256 = oggBuffer
+      ? crypto.createHash('sha256').update(oggBuffer).digest('base64')
+      : undefined;
+
+    const taggedWebp = attachWhatsAppStickerExif(visualRes.rawWebp, {
+      packName: options.packName,
+      author: options.author,
+      emojis: options.emoji ? [options.emoji] : [],
+      soundSha256,
+    });
+
     return {
-      webpBuffer: animRes.webpBuffer,
+      webpBuffer: taggedWebp,
       oggBuffer,
       audioDurationSeconds,
-      isAnimated: true,
-      width: animRes.side,
-      height: animRes.side,
+      isAnimated: visualRes.isAnimated,
+      width: visualRes.side,
+      height: visualRes.side,
     };
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

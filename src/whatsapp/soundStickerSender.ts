@@ -19,6 +19,7 @@ export interface SendStickerOptions {
 /**
  * Sends either a native WhatsApp Sound Sticker (field 134 audioStickerMessage
  * containing StickerMessage + field 26 AudioMessage) or a standard sticker.
+ * Uploads audio and WebP concurrently for minimum latency.
  */
 export async function sendConvertedSticker(
   sock: WASocket,
@@ -47,40 +48,41 @@ export async function sendConvertedSticker(
     throw new Error('No hay sesión activa de WhatsApp para enviar el sticker');
   }
 
-  const audioPrepared = await prepareWAMessageMedia(
-    {
-      audio: media.oggBuffer,
-      mimetype: 'audio/ogg; codecs=opus',
-      ptt: false,
-      seconds: media.audioDurationSeconds ?? 1,
-    },
-    {
-      upload: sock.waUploadToServer,
-      logger: options.logger,
-      jid,
-    }
-  );
+  // Upload Ogg/Opus audio and animated WebP sticker to WhatsApp servers in parallel.
+  const [audioPrepared, stickerPrepared] = await Promise.all([
+    prepareWAMessageMedia(
+      {
+        audio: media.oggBuffer,
+        mimetype: 'audio/ogg; codecs=opus',
+        ptt: false,
+        seconds: media.audioDurationSeconds ?? 1,
+      },
+      {
+        upload: sock.waUploadToServer,
+        logger: options.logger,
+        jid,
+      }
+    ),
+    prepareWAMessageMedia(
+      {
+        sticker: media.webpBuffer,
+        isAnimated: media.isAnimated,
+        width: media.width,
+        height: media.height,
+      },
+      {
+        upload: sock.waUploadToServer,
+        logger: options.logger,
+        jid,
+      }
+    ),
+  ]);
 
   const audioMsg = audioPrepared.audioMessage;
   if (!audioMsg) {
     throw new Error('No se pudo subir la pista de audio Ogg/Opus');
   }
-  // WhatsApp Sound Stickers leave AudioMessage.ptt unset.
   delete audioMsg.ptt;
-
-  const stickerPrepared = await prepareWAMessageMedia(
-    {
-      sticker: media.webpBuffer,
-      isAnimated: media.isAnimated,
-      width: media.width,
-      height: media.height,
-    },
-    {
-      upload: sock.waUploadToServer,
-      logger: options.logger,
-      jid,
-    }
-  );
 
   const stickerMsg = stickerPrepared.stickerMessage as SoundStickerMessage | null | undefined;
   if (!stickerMsg) {

@@ -23,7 +23,9 @@ import qrcode from 'qrcode-terminal';
 import type { AppConfig, StickerFit } from '../config.js';
 import { convertToStickerMedia } from '../media/converter.js';
 import {
+  isAuthorizedGroup,
   isChatAllowed,
+  isGroupAdminSender,
   isOwnerSender,
   parseBotCommand,
 } from './accessControl.js';
@@ -206,6 +208,7 @@ export class WhatsAppManager extends EventEmitter {
   private readonly sentMessagesCache = new Map<string, proto.IMessage>();
   private readonly sentMessagesOrder: string[] = [];
   private readonly groupMetaCache = new Map<string, { meta: GroupMetadata; fetchedAt: number }>();
+  private readonly commandCooldowns = new Map<string, number>();
 
   private currentSock: WASocket | undefined;
   private status: WhatsAppConnectionStatus = 'disconnected';
@@ -283,11 +286,15 @@ export class WhatsAppManager extends EventEmitter {
       .sort((a, b) => a.subject.localeCompare(b.subject));
   }
 
-  /** Starts a fresh QR linking session (intended for Discord QR 4K or CLI). */
+  /** Starts a QR linking session, reusing an active QR if already waiting to prevent spam. */
   async startQrSession(options: { printTerminalQr?: boolean } = {}): Promise<string> {
     if (this.status === 'connected') {
-      throw new Error('WhatsApp is already connected. Disconnect first to link another account.');
+      throw new Error('WhatsApp is already linked and active. Disconnect first to link another account.');
     }
+    if (this.status === 'connecting' && this.latestQr) {
+      return this.latestQr;
+    }
+
     this.printTerminalQr = Boolean(options.printTerminalQr);
     this.reconnectAttempts = 0;
     await this.teardownSocketOnly();
@@ -330,7 +337,7 @@ export class WhatsAppManager extends EventEmitter {
   /** Starts a fresh pairing-code linking session for the given phone number. */
   async requestPairingSession(phoneDigits: string): Promise<string> {
     if (this.status === 'connected') {
-      throw new Error('WhatsApp is already connected. Disconnect first to link another account.');
+      throw new Error('WhatsApp is already linked and active. Disconnect first to link another account.');
     }
     const sanitized = phoneDigits.replace(/\D/g, '');
     if (sanitized.length < 7 || sanitized.length > 15) {
@@ -342,7 +349,6 @@ export class WhatsAppManager extends EventEmitter {
     await this.teardownSocketOnly();
     await fs.rm(this.config.authDir, { recursive: true, force: true });
 
-    // Pass empty pairingPhone so connectInternal does not trigger a duplicate requestPairingCode.
     const sock = await this.connectInternal({ pairingPhone: '' });
     await new Promise<void>((resolve, reject) => {
       if (this.latestQr) {
@@ -376,7 +382,6 @@ export class WhatsAppManager extends EventEmitter {
     return code;
   }
 
-  /** Auto-connects using saved credentials (or CLI mode if run standalone). */
   async connectExistingOrCli(): Promise<void> {
     const hasSaved = await this.hasSavedSession();
     if (!hasSaved) {
@@ -444,6 +449,18 @@ export class WhatsAppManager extends EventEmitter {
     }
   }
 
+  private isCommandOnCooldown(key: string, cooldownMs = 2500): boolean {
+    const now = Date.now();
+    const prev = this.commandCooldowns.get(key) ?? 0;
+    if (now - prev < cooldownMs) return true;
+    this.commandCooldowns.set(key, now);
+    if (this.commandCooldowns.size > 500) {
+      const firstKey = this.commandCooldowns.keys().next().value;
+      if (firstKey) this.commandCooldowns.delete(firstKey);
+    }
+    return false;
+  }
+
   private async connectInternal(opts: { pairingPhone: string }): Promise<WASocket> {
     const epoch = ++this.sessionEpoch;
     if (this.reconnectTimer) {
@@ -503,6 +520,10 @@ export class WhatsAppManager extends EventEmitter {
       }
     });
 
+    sock.ev.on('group-participants.update', ({ id }) => {
+      if (id) this.groupMetaCache.delete(id);
+    });
+
     sock.ev.on('connection.update', async (update) => {
       if (epoch !== this.sessionEpoch) return;
       const { connection, lastDisconnect, qr } = update;
@@ -544,7 +565,7 @@ export class WhatsAppManager extends EventEmitter {
         this.latestQr = undefined;
         this.logger.info({ user: sock.user?.id }, 'Bot de WhatsApp conectado');
         this.emit('connected', { userId: sock.user?.id, userName: sock.user?.name });
-        await this.printParticipatingGroups(sock);
+        await this.printParticipatingGroups();
       } else if (connection === 'close') {
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -596,10 +617,16 @@ export class WhatsAppManager extends EventEmitter {
     return sock;
   }
 
-  private async getGroupMeta(sock: WASocket, groupJid: string): Promise<GroupMetadata | undefined> {
-    const cached = this.groupMetaCache.get(groupJid);
-    if (cached && Date.now() - cached.fetchedAt < 5 * 60_000) {
-      return cached.meta;
+  private async getGroupMeta(
+    sock: WASocket,
+    groupJid: string,
+    forceRefresh = false
+  ): Promise<GroupMetadata | undefined> {
+    if (!forceRefresh) {
+      const cached = this.groupMetaCache.get(groupJid);
+      if (cached && Date.now() - cached.fetchedAt < 5 * 60_000) {
+        return cached.meta;
+      }
     }
     try {
       const meta = await sock.groupMetadata(groupJid);
@@ -631,7 +658,7 @@ export class WhatsAppManager extends EventEmitter {
       this.rememberSentMessage(sent);
       return true;
     } catch (err) {
-      this.logger.debug({ err, jid }, 'No se pudo borrar el mensaje original (¿el bot es admin del grupo?)');
+      this.logger.debug({ err, jid }, 'No se pudo borrar el mensaje original');
       return false;
     }
   }
@@ -643,7 +670,7 @@ export class WhatsAppManager extends EventEmitter {
     this.rememberSentMessage(sent);
   }
 
-  private async printParticipatingGroups(sock: WASocket): Promise<void> {
+  private async printParticipatingGroups(): Promise<void> {
     try {
       const groups = await this.getParticipatingGroupsSnapshot();
       this.logger.info(`Grupos y comunidades detectados (${groups.length}):`);
@@ -660,7 +687,7 @@ export class WhatsAppManager extends EventEmitter {
         this.groupSettings.getRuntimeAllowedGroups().size === 0 &&
         this.groupSettings.getRuntimeAllowedCommunities().size === 0
       ) {
-        this.logger.warn('No hay grupos activados aún. Escribe /ready en el grupo donde quieras usar el bot.');
+        this.logger.warn('No hay grupos activados aún. Escribe /ready como admin en el grupo donde quieras usar el bot.');
       }
     } catch (err) {
       this.logger.warn({ err }, 'No se pudo listar los grupos al iniciar');
@@ -679,16 +706,70 @@ export class WhatsAppManager extends EventEmitter {
     const text = extractMessageText(unwrapped);
     const command = parseBotCommand(text, this.config.commandPrefixes);
     const isGroup = isJidGroup(chatJid);
-    const groupMeta = isGroup ? await this.getGroupMeta(sock, chatJid) : undefined;
+    let groupMeta = isGroup ? await this.getGroupMeta(sock, chatJid) : undefined;
+    const contextInfo = extractContextInfo(unwrapped);
 
-    if (command?.kind === 'ready' || command?.kind === 'unready') {
-      // Only the owner of the linked WhatsApp account (or OWNER_JIDS) can activate/deactivate groups.
-      if (!isOwnerSender(msg, this.config)) return;
-      if (!isGroup) {
-        await this.sendTextReply(sock, msg, 'Usa este comando dentro de un grupo.');
+    if (command?.kind === 'add_admin' || command?.kind === 'del_admin') {
+      if (!isOwnerSender(msg, this.config, this.groupSettings)) return;
+      if (this.isCommandOnCooldown(`adm:${chatJid}`)) return;
+
+      const targetCandidate =
+        contextInfo?.mentionedJid?.[0] || contextInfo?.participant || command.target;
+      if (!targetCandidate) {
+        await this.sendTextReply(
+          sock,
+          msg,
+          'Responde al mensaje del usuario o indica su número (ej. `/addadmin 15551234567`).'
+        );
         return;
       }
+
+      if (command.kind === 'add_admin') {
+        const norm = await this.groupSettings.addBotAdmin(targetCandidate);
+        await this.sendTextReply(sock, msg, `*Administrador agregado:* \`${norm}\``);
+      } else {
+        const removed = await this.groupSettings.removeBotAdmin(targetCandidate);
+        await this.sendTextReply(
+          sock,
+          msg,
+          removed
+            ? '*Permiso de administrador revocado.*'
+            : '*Ese usuario no estaba en la lista de administradores del bot.*'
+        );
+      }
+      return;
+    }
+
+    if (command?.kind === 'ready' || command?.kind === 'unready') {
+      if (!isGroup) {
+        if (isOwnerSender(msg, this.config, this.groupSettings)) {
+          await this.sendTextReply(sock, msg, 'Usa este comando dentro de un grupo.');
+        }
+        return;
+      }
+
+      // Refresh group metadata if cached participants don't reflect a recent admin promotion.
+      if (!isGroupAdminSender(msg, groupMeta, this.config, this.groupSettings)) {
+        groupMeta = await this.getGroupMeta(sock, chatJid, true);
+        if (!isGroupAdminSender(msg, groupMeta, this.config, this.groupSettings)) {
+          return;
+        }
+      }
+
+      if (this.isCommandOnCooldown(`ready:${chatJid}`)) return;
+
+      const alreadyAuthorized = isAuthorizedGroup(chatJid, groupMeta, this.groupSettings);
+
       if (command.kind === 'ready') {
+        if (alreadyAuthorized) {
+          await this.sendTextReply(
+            sock,
+            msg,
+            '*Este grupo ya se encuentra vinculado y activo.* No es necesario volver a autorizarlo; cualquier miembro o administrador puede enviar videos para convertirlos en sticker.'
+          );
+          return;
+        }
+
         if (groupMeta?.isCommunity) {
           await this.groupSettings.addAllowedCommunity(chatJid);
         } else {
@@ -697,13 +778,17 @@ export class WhatsAppManager extends EventEmitter {
         await this.sendTextReply(
           sock,
           msg,
-          `*Grupo activado.*\nEnvía cualquier video o GIF (máx. *${this.config.maxDurationSeconds}s*) y se convertirá automáticamente en Sticker con Sonido. Escribe \`/ayuda\` para ver los límites.`
+          `*Grupo autorizado.*\nCualquier miembro o administrador que envíe un video o GIF (máx. *${this.config.maxDurationSeconds}s*) recibirá su Sticker con Sonido automáticamente. Escribe \`/ayuda\` para ver los detalles.`
         );
-        this.logger.info({ chatJid }, 'Grupo activado con /ready');
+        this.logger.info({ chatJid }, 'Grupo autorizado con /ready');
       } else {
+        if (!alreadyAuthorized) {
+          await this.sendTextReply(sock, msg, '*Este grupo no se encuentra autorizado actualmente.*');
+          return;
+        }
         await this.groupSettings.removeAllowedGroup(chatJid);
         await this.groupSettings.removeAllowedCommunity(chatJid);
-        await this.sendTextReply(sock, msg, '*Grupo desactivado.* Escribe `/ready` para activarlo otra vez.');
+        await this.sendTextReply(sock, msg, '*Grupo desactivado.* Escribe `/ready` para volver a autorizarlo.');
         this.logger.info({ chatJid }, 'Grupo desactivado con /unready');
       }
       return;
@@ -714,17 +799,16 @@ export class WhatsAppManager extends EventEmitter {
     }
 
     if (command?.kind === 'help') {
+      if (this.isCommandOnCooldown(`help:${chatJid}`)) return;
       const maxSec = this.config.maxDurationSeconds;
       const helpMsg = [
         '*Guía de Stickers con Sonido*',
         '',
-        '• *Uso automático:* Envía cualquier *video con audio* o *GIF* directamente al grupo (sin comandos).',
-        `• *Duración máxima:* Hasta *${maxSec} segundos* por video (si dura más, se recortan automáticamente los primeros ${maxSec} segundos).`,
-        '• *Peso máximo:* Compresión automática a menos de *1 MB* en formato WebP 512×512 + audio Opus.',
-        ...(this.config.deleteSourceMessage
-          ? ['• *Limpieza automática:* Al enviar el sticker, el video original se elimina del chat para mantener el grupo ordenado.']
-          : []),
-        '• *Reproducción:* Toca el sticker para escuchar su sonido (requiere tener WhatsApp actualizado).',
+        '• *Uso automático:* Cualquier miembro o administrador puede enviar un *video con audio* o *GIF* directamente al grupo.',
+        '• *Proceso:* El bot reacciona al video mientras lo procesa y responde con el *Sticker con Sonido* sincronizado en alta calidad.',
+        `• *Duración máxima:* Hasta *${maxSec} segundos* por video (si dura más, se toman automáticamente los primeros ${maxSec} segundos).`,
+        '• *Calidad:* Resolución 512×512 fluida + audio Opus sincronizado (< 1 MB).',
+        '• *Reproducción:* Toca el sticker generado para escuchar su sonido (requiere WhatsApp actualizado).',
       ].join('\n');
       await this.sendTextReply(sock, msg, helpMsg);
       return;
@@ -732,7 +816,6 @@ export class WhatsAppManager extends EventEmitter {
 
     if (msg.key.fromMe && !this.config.processOwnMessages) return;
 
-    const contextInfo = extractContextInfo(unwrapped);
     const visual = extractVisualFromContent(unwrapped, msg.key, false);
     if (!visual) return;
     if (visual.kind === 'image' && !visual.isGifPlayback && !this.config.autoStickerIncludeImages) return;
@@ -740,15 +823,20 @@ export class WhatsAppManager extends EventEmitter {
     const includeAudio = !visual.isGifPlayback;
     const fit: StickerFit = this.config.stickerFit;
 
-    await this.jobQueue.run(async () => {
-      await this.safeReact(sock, msg, this.config.reactProcessing);
+    // React first right away when a video arrives, keeping the original video message in chat.
+    await this.safeReact(sock, msg, this.config.reactProcessing);
 
+    await this.jobQueue.run(async () => {
+      const t0 = Date.now();
       try {
         const visualBuffer = await downloadMediaMessage(
           { key: visual.sourceKey, message: visual.message },
           'buffer',
           {},
-          { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
+          {
+            logger: this.logger.child({ module: 'baileys' }, { level: 'warn' }),
+            reuploadRequest: sock.updateMediaMessage,
+          }
         );
 
         const converted = await convertToStickerMedia({
@@ -791,7 +879,7 @@ export class WhatsAppManager extends EventEmitter {
             withSound: Boolean(converted.oggBuffer),
             webpBytes: converted.webpBuffer.length,
             oggBytes: converted.oggBuffer?.length ?? 0,
-            deletedSource: this.config.deleteSourceMessage,
+            ms: Date.now() - t0,
           },
           'Sticker enviado correctamente'
         );
