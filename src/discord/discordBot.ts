@@ -272,8 +272,8 @@ export async function startDiscordBot(
         const container = buildNoticeContainer(
           'WhatsApp Linked Successfully',
           [
-            `Connected account: \`${info.userId ?? 'unknown'}\`${info.userName ? ` (${info.userName})` : ''}`,
-            'Your session is now active 24/7. Send a video or GIF in your authorized WhatsApp group or community to test Sound Stickers!',
+            `\`ACCOUNT\` **Linked Device:** \`${info.userId ?? 'unknown'}\`${info.userName ? ` (${info.userName})` : ''}`,
+            '`NEXT` **Activate a Group** — Send `/ready` inside your WhatsApp group or community to start generating Sound Stickers.',
           ].join('\n'),
           0x57f287
         );

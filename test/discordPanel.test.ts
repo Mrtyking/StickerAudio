@@ -49,6 +49,12 @@ test('panelBuilder generates valid Components V2 Container with MediaGallery and
   assert.equal(panelJson.type, ComponentType.Container);
   assert.equal(panelJson.accent_color, 0x5865f2);
 
+  const serialized = JSON.stringify(panelJson);
+  assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(serialized), false, 'Panel must not contain emojis');
+
+  const separators = panelJson.components.filter((c) => c.type === ComponentType.Separator);
+  assert.equal(separators.length, 5);
+
   const gallery = panelJson.components.find((c) => c.type === ComponentType.MediaGallery);
   assert.ok(gallery && 'items' in gallery);
   assert.equal(gallery.items[0]?.media.url, `attachment://${BANNER_ATTACHMENT_NAME}`);

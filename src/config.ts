@@ -124,7 +124,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     discordAllowedRoleId: (env.DISCORD_ALLOWED_ROLE_ID ?? '').trim(),
     discordBannerPath: path.resolve(env.DISCORD_BANNER_PATH?.trim() || './assets/nobody.gif'),
     discordAccentColor: parseColorHex(env.DISCORD_ACCENT_COLOR, 0x5865f2),
-    discordPanelTitle: (env.DISCORD_PANEL_TITLE ?? 'StickerAudio Sync').trim() || 'StickerAudio Sync',
+    discordPanelTitle: (env.DISCORD_PANEL_TITLE ?? 'Nobody Sync').trim() || 'Nobody Sync',
     discordQrWidth: parsePositiveInt(env.DISCORD_QR_WIDTH, 3840, 512, 4096),
   };
 }
