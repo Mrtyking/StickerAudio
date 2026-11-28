@@ -68,6 +68,7 @@ interface VisualMediaRef {
   message: proto.IMessage;
   sourceKey: WAMessage['key'];
   isGifPlayback: boolean;
+  fileSha256?: string;
 }
 
 class AsyncConcurrencyQueue {
@@ -99,11 +100,11 @@ class AsyncConcurrencyQueue {
   }
 }
 
-class BoundedIdSet {
+export class BoundedIdSet {
   private readonly ids = new Set<string>();
   private readonly order: string[] = [];
 
-  constructor(private readonly capacity = 500) {}
+  constructor(private readonly capacity = 2000) {}
 
   add(id: string | null | undefined): void {
     if (!id || this.ids.has(id)) return;
@@ -145,6 +146,11 @@ function extractContextInfo(content: proto.IMessage | undefined): proto.IContext
   );
 }
 
+function bytesToBase64(bytes: Uint8Array | null | undefined): string | undefined {
+  if (!bytes || bytes.length === 0) return undefined;
+  return Buffer.from(bytes).toString('base64');
+}
+
 function extractVisualFromContent(
   content: proto.IMessage | undefined,
   key: WAMessage['key'],
@@ -158,6 +164,7 @@ function extractVisualFromContent(
       message: { videoMessage: content.videoMessage },
       sourceKey: key,
       isGifPlayback: Boolean(content.videoMessage.gifPlayback),
+      fileSha256: bytesToBase64(content.videoMessage.fileSha256 ?? content.videoMessage.mediaKey),
     };
   }
   if (content.imageMessage) {
@@ -167,6 +174,7 @@ function extractVisualFromContent(
       message: { imageMessage: content.imageMessage },
       sourceKey: key,
       isGifPlayback: false,
+      fileSha256: bytesToBase64(content.imageMessage.fileSha256 ?? content.imageMessage.mediaKey),
     };
   }
   if (allowStickerSource && content.stickerMessage) {
@@ -176,10 +184,14 @@ function extractVisualFromContent(
       message: { stickerMessage: content.stickerMessage },
       sourceKey: key,
       isGifPlayback: false,
+      fileSha256: bytesToBase64(content.stickerMessage.fileSha256 ?? content.stickerMessage.mediaKey),
     };
   }
   if (content.documentMessage) {
     const mime = (content.documentMessage.mimetype || '').toLowerCase();
+    const docSha = bytesToBase64(
+      content.documentMessage.fileSha256 ?? content.documentMessage.mediaKey
+    );
     if (mime.startsWith('video/')) {
       return {
         kind: 'video',
@@ -187,6 +199,7 @@ function extractVisualFromContent(
         message: { documentMessage: content.documentMessage },
         sourceKey: key,
         isGifPlayback: false,
+        fileSha256: docSha,
       };
     }
     if (mime.startsWith('image/')) {
@@ -196,6 +209,7 @@ function extractVisualFromContent(
         message: { documentMessage: content.documentMessage },
         sourceKey: key,
         isGifPlayback: mime.includes('gif'),
+        fileSha256: docSha,
       };
     }
   }
@@ -209,7 +223,8 @@ export class WhatsAppManager extends EventEmitter {
   private readonly mediaLog: pino.Logger;
   private readonly baileysLog: pino.Logger;
   private readonly jobQueue: AsyncConcurrencyQueue;
-  private readonly botSentMessageIds = new BoundedIdSet();
+  private readonly botSentMessageIds = new BoundedIdSet(1000);
+  private readonly processedIncomingIds = new BoundedIdSet(2500);
   private readonly sentMessagesCache = new Map<string, proto.IMessage>();
   private readonly sentMessagesOrder: string[] = [];
   private readonly groupMetaCache = new Map<string, { meta: GroupMetadata; fetchedAt: number }>();
@@ -430,6 +445,8 @@ export class WhatsAppManager extends EventEmitter {
     this.latestQr = undefined;
     if (sock) {
       try {
+        sock.ev.removeAllListeners('messages.upsert');
+        sock.ev.removeAllListeners('connection.update');
         sock.end(undefined);
       } catch {
         // Ignore teardown errors.
@@ -464,6 +481,16 @@ export class WhatsAppManager extends EventEmitter {
   }
 
   private async connectInternal(opts: { pairingPhone: string }): Promise<WASocket> {
+    if (this.currentSock) {
+      try {
+        this.currentSock.ev.removeAllListeners('messages.upsert');
+        this.currentSock.ev.removeAllListeners('connection.update');
+        this.currentSock.end(undefined);
+      } catch {
+        // Ignore cleanup errors on previous socket.
+      }
+      this.currentSock = undefined;
+    }
     const epoch = ++this.sessionEpoch;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -698,6 +725,20 @@ export class WhatsAppManager extends EventEmitter {
 
     const text = extractMessageText(unwrapped);
     const command = parseBotCommand(text, this.config.commandPrefixes);
+    const visual = extractVisualFromContent(unwrapped, msg.key, false);
+
+    // Ignore messages without commands or media before claiming msg.key.id so undecrypted
+    // SenderKey stubs do not consume the message ID prior to retry delivery.
+    if (!command && !visual) return;
+
+    // Synchronous message-ID deduplication BEFORE any await: blocks duplicate Baileys
+    // event-buffer flushes, companion deviceSentMessage echoes, and PDO placeholder resends.
+    const msgDedupeKey = msg.key.id ? `${chatJid}:${msg.key.id}` : undefined;
+    if (msgDedupeKey) {
+      if (this.processedIncomingIds.has(msgDedupeKey)) return;
+      this.processedIncomingIds.add(msgDedupeKey);
+    }
+
     const isGroup = isJidGroup(chatJid);
     let groupMeta = isGroup ? await this.getGroupMeta(sock, chatJid) : undefined;
     const contextInfo = extractContextInfo(unwrapped);
@@ -809,9 +850,21 @@ export class WhatsAppManager extends EventEmitter {
 
     if (msg.key.fromMe && !this.config.processOwnMessages) return;
 
-    const visual = extractVisualFromContent(unwrapped, msg.key, false);
     if (!visual) return;
     if (visual.kind === 'image' && !visual.isGifPlayback && !this.config.autoStickerIncludeImages) return;
+
+    // Secondary media SHA-256 deduplication per chat + sender to block duplicate companion stanzas
+    // even if WhatsApp assigns distinct stanza IDs during HD media sync.
+    if (visual.fileSha256) {
+      const senderKey = normalizeUserIdentifier(
+        msg.key.fromMe
+          ? sock.user?.id || 'me'
+          : msg.key.participant || msg.key.participantAlt || chatJid
+      );
+      if (this.isCommandOnCooldown(`media:${chatJid}:${senderKey}:${visual.fileSha256}`, 25_000)) {
+        return;
+      }
+    }
 
     const includeAudio = !visual.isGifPlayback;
     const fit: StickerFit = this.config.stickerFit;

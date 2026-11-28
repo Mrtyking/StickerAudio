@@ -13,6 +13,7 @@ import {
   parseBotCommand,
 } from '../src/whatsapp/accessControl.js';
 import { GroupSettingsStore } from '../src/whatsapp/groupSettings.js';
+import { BoundedIdSet } from '../src/whatsapp/bot.js';
 
 test('parseBotCommand recognizes /ready, /unready, /ayuda, /addadmin, and /deladmin', () => {
   const prefixes = ['/', '#', '!'];
@@ -118,4 +119,18 @@ test('owner and group admin detection allows any group admin to authorize groups
   assert.equal(isOwnerSender(selfMsg, cfg), true);
   assert.equal(isOwnerSender(strangerMsg, cfg), false);
   assert.equal(isOwnerSender(adminMsg, cfg), false);
+});
+
+test('BoundedIdSet deduplicates repeated incoming message keys and evicts oldest entries cleanly', () => {
+  const seen = new BoundedIdSet(3);
+  seen.add('chat1:MSG_A');
+  seen.add('chat1:MSG_B');
+  seen.add('chat1:MSG_C');
+
+  assert.equal(seen.has('chat1:MSG_A'), true);
+  assert.equal(seen.has('chat1:MSG_B'), true);
+
+  seen.add('chat1:MSG_D');
+  assert.equal(seen.has('chat1:MSG_A'), false);
+  assert.equal(seen.has('chat1:MSG_D'), true);
 });
