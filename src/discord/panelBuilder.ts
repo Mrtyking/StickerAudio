@@ -10,7 +10,7 @@ import {
   TextDisplayBuilder,
 } from 'discord.js';
 import type { AppConfig } from '../config.js';
-import type { WhatsAppGroupSummary, WhatsAppStatusSnapshot } from '../whatsapp/bot.js';
+import type { WhatsAppStatusSnapshot } from '../whatsapp/bot.js';
 
 export const PANEL_BUTTON_IDS = {
   QR: 'wa_panel:qr',
@@ -23,6 +23,8 @@ export const PAIRING_MODAL_ID = 'wa_panel:pairing_modal';
 export const PAIRING_PHONE_INPUT_ID = 'wa_panel:phone_input';
 export const BANNER_ATTACHMENT_NAME = 'nobody.gif';
 export const QR_ATTACHMENT_NAME = 'whatsapp-qr-4k.png';
+
+const BRAND_FOOTER = 'by [NexOAuth2](https://nexoauth2.com/)';
 
 function createDivider(): SeparatorBuilder {
   return new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true);
@@ -90,7 +92,7 @@ export function buildMainPanelContainer(
       new SectionBuilder()
         .addTextDisplayComponents(
           new TextDisplayBuilder().setContent(
-            '`03` **System Status**\n-# Check live connection health, linked session, and activated groups.'
+            '`03` **System Status**\n-# Check live connection health and active WhatsApp session.'
           )
         )
         .setButtonAccessory(
@@ -118,7 +120,7 @@ export function buildMainPanelContainer(
     .addSeparatorComponents(createDivider())
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        '-# Your session stays active 24/7  •  Never share your QR code or pairing code'
+        `-# Your session stays active 24/7  •  Never share your QR code or pairing code  •  ${BRAND_FOOTER}`
       )
     );
 
@@ -146,7 +148,7 @@ export function buildQrContainer(
     .addSeparatorComponents(createDivider())
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        `${note}\n-# The QR code refreshes automatically if it expires before scanning.`
+        `${note}\n-# The QR code refreshes automatically if it expires before scanning  •  ${BRAND_FOOTER}`
       )
     );
 }
@@ -180,14 +182,15 @@ export function buildPairingCodeContainer(
     )
     .addSeparatorComponents(createDivider())
     .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent('-# Waiting for confirmation from your device')
+      new TextDisplayBuilder().setContent(
+        `-# Waiting for confirmation from your device  •  ${BRAND_FOOTER}`
+      )
     );
 }
 
 export function buildStatusContainer(
   config: AppConfig,
-  snapshot: WhatsAppStatusSnapshot,
-  groups: WhatsAppGroupSummary[]
+  snapshot: WhatsAppStatusSnapshot
 ): ContainerBuilder {
   const statusBadge =
     snapshot.status === 'connected'
@@ -213,36 +216,13 @@ export function buildStatusContainer(
     `\`UPTIME\` **Connected Since:** ${uptimeText}`,
     `\`STATS\` **Stickers Generated:** \`${snapshot.stickersGenerated}\``,
     `\`QUEUE\` **FFmpeg Workers:** \`${snapshot.activeJobs}\` active / \`${snapshot.queuedJobs}\` queued`,
-    `\`PACK\` **Metadata:** \`${config.stickerPackName}\` · \`${config.stickerAuthor}\``,
-    `\`GROUPS\` **Activated Groups:** ${snapshot.allowedGroups.length > 0 ? snapshot.allowedGroups.map((g) => `\`${g}\``).join(', ') : 'None (send `/ready` in a WhatsApp group)'}`,
-    ...(snapshot.allowedCommunities.length > 0
-      ? [
-          `\`COMMUNITIES\` **Activated Communities:** ${snapshot.allowedCommunities.map((c) => `\`${c}\``).join(', ')}`,
-        ]
-      : []),
   ];
 
-  const container = new ContainerBuilder()
+  return new ContainerBuilder()
     .setAccentColor(snapshot.status === 'connected' ? 0x57f287 : config.discordAccentColor)
-    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
-
-  if (groups.length > 0) {
-    const preview = groups.slice(0, 12).map((g) => {
-      const kind = g.isCommunity ? 'Community' : g.linkedParent ? 'Subgroup' : 'Group';
-      const stateTag = g.authorized ? '`ACTIVE`' : '`INACTIVE`';
-      return `${stateTag} **${g.subject}** (${kind}) — \`${g.id}\``;
-    });
-    const extra = groups.length > 12 ? `\n-# ...and ${groups.length - 12} additional groups` : '';
-    container
-      .addSeparatorComponents(createDivider())
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-          `**Detected WhatsApp Groups (${groups.length})**\n${preview.join('\n')}${extra}`
-        )
-      );
-  }
-
-  return container;
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+    .addSeparatorComponents(createDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${BRAND_FOOTER}`));
 }
 
 export function buildNoticeContainer(
@@ -254,5 +234,7 @@ export function buildNoticeContainer(
     .setAccentColor(accentColor)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(`### ${title}\n${description}`)
-    );
+    )
+    .addSeparatorComponents(createDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${BRAND_FOOTER}`));
 }

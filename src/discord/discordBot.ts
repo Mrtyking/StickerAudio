@@ -1,5 +1,6 @@
 import {
   ActionRowBuilder,
+  ActivityType,
   AttachmentBuilder,
   Client,
   GatewayIntentBits,
@@ -136,6 +137,16 @@ export async function startDiscordBot(
   const logger = waManager.logger;
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
+    presence: {
+      status: 'online',
+      activities: [
+        {
+          name: 'https://nexoauth2.com/',
+          type: ActivityType.Custom,
+          state: 'https://nexoauth2.com/',
+        },
+      ],
+    },
   });
 
   async function enforceWhitelist(): Promise<void> {
@@ -236,9 +247,8 @@ export async function startDiscordBot(
 
     await interaction.deferReply({ flags: V2_EPHEMERAL_FLAGS });
     const snapshot = await waManager.getStatusSnapshot();
-    const groups = await waManager.getParticipatingGroupsSnapshot();
     await interaction.editReply({
-      components: [buildStatusContainer(config, snapshot, groups)],
+      components: [buildStatusContainer(config, snapshot)],
       flags: MessageFlags.IsComponentsV2,
     });
   }
@@ -324,6 +334,16 @@ export async function startDiscordBot(
 
   client.once('clientReady', async (readyClient) => {
     logger.info({ tag: readyClient.user.tag }, 'Discord bot ready');
+    readyClient.user.setPresence({
+      status: 'online',
+      activities: [
+        {
+          name: 'https://nexoauth2.com/',
+          type: ActivityType.Custom,
+          state: 'https://nexoauth2.com/',
+        },
+      ],
+    });
     await enforceWhitelist();
     try {
       await registerGuildCommands(client, config, logger);
@@ -448,9 +468,8 @@ export async function startDiscordBot(
         if (interaction.customId === PANEL_BUTTON_IDS.STATUS) {
           await interaction.deferReply({ flags: V2_EPHEMERAL_FLAGS });
           const snapshot = await waManager.getStatusSnapshot();
-          const groups = await waManager.getParticipatingGroupsSnapshot();
           await interaction.editReply({
-            components: [buildStatusContainer(config, snapshot, groups)],
+            components: [buildStatusContainer(config, snapshot)],
             flags: MessageFlags.IsComponentsV2,
           });
           return;

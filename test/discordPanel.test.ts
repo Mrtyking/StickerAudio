@@ -79,29 +79,22 @@ test('panelBuilder generates valid Components V2 Container with MediaGallery and
   const pairJson = buildPairingCodeContainer(cfg, '15551234567', 'abcd1234').toJSON();
   assert.equal(pairJson.type, ComponentType.Container);
 
-  const statusJson = buildStatusContainer(
-    cfg,
-    {
-      status: 'connected',
-      userId: '15551234567@s.whatsapp.net',
-      userName: 'Bot',
-      connectedAt: Date.now(),
-      stickersGenerated: 3,
-      activeJobs: 0,
-      queuedJobs: 0,
-      hasSavedCreds: true,
-      allowedGroups: ['120363000000000001@g.us'],
-      allowedCommunities: [],
-    },
-    [
-      {
-        id: '120363000000000001@g.us',
-        subject: 'Stickers con audio',
-        isCommunity: false,
-        authorized: true,
-        autoStickerEnabled: true,
-      },
-    ]
-  ).toJSON();
+  const statusJson = buildStatusContainer(cfg, {
+    status: 'connected',
+    userId: '15551234567@s.whatsapp.net',
+    userName: 'Bot',
+    connectedAt: Date.now(),
+    stickersGenerated: 3,
+    activeJobs: 0,
+    queuedJobs: 0,
+    hasSavedCreds: true,
+    allowedGroups: ['120363000000000001@g.us'],
+    allowedCommunities: [],
+  }).toJSON();
   assert.equal(statusJson.type, ComponentType.Container);
+  const statusSerialized = JSON.stringify(statusJson);
+  assert.equal(statusSerialized.includes('Metadata'), false);
+  assert.equal(statusSerialized.includes('Activated Groups'), false);
+  assert.equal(statusSerialized.includes('NexOAuth2'), true);
+  assert.equal(serialized.includes('NexOAuth2'), true);
 });
