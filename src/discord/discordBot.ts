@@ -52,34 +52,10 @@ function buildSlashCommands() {
 
   const waGroup = new SlashCommandBuilder()
     .setName('wagroup')
-    .setDescription('Manage authorized WhatsApp groups and communities')
+    .setDescription('Show the WhatsApp groups activated with /ready')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand((sub) =>
-      sub.setName('list').setDescription('List authorized and detected WhatsApp groups/communities')
-    )
-    .addSubcommand((sub) =>
-      sub
-        .setName('allow')
-        .setDescription('Authorize a WhatsApp group JID')
-        .addStringOption((opt) =>
-          opt.setName('jid').setDescription('WhatsApp group JID (e.g. 120363...@g.us)').setRequired(true)
-        )
-    )
-    .addSubcommand((sub) =>
-      sub
-        .setName('community')
-        .setDescription('Authorize an entire WhatsApp Community parent JID')
-        .addStringOption((opt) =>
-          opt.setName('jid').setDescription('WhatsApp community JID (e.g. 120363...@g.us)').setRequired(true)
-        )
-    )
-    .addSubcommand((sub) =>
-      sub
-        .setName('remove')
-        .setDescription('Remove a runtime-authorized WhatsApp group or community JID')
-        .addStringOption((opt) =>
-          opt.setName('jid').setDescription('WhatsApp group or community JID').setRequired(true)
-        )
+      sub.setName('list').setDescription('List detected and activated WhatsApp groups')
     );
 
   return [setupPanel.toJSON(), waGroup.toJSON()];
@@ -224,50 +200,12 @@ export async function startDiscordBot(
     }
 
     await interaction.deferReply({ flags: V2_EPHEMERAL_FLAGS });
-    const sub = interaction.options.getSubcommand();
-
-    if (sub === 'list') {
-      const snapshot = await waManager.getStatusSnapshot();
-      const groups = await waManager.getParticipatingGroupsSnapshot();
-      await interaction.editReply({
-        components: [buildStatusContainer(config, snapshot, groups)],
-        flags: MessageFlags.IsComponentsV2,
-      });
-      return;
-    }
-
-    const rawJid = interaction.options.getString('jid', true);
-    if (sub === 'allow') {
-      const norm = await waManager.groupSettings.addAllowedGroup(rawJid);
-      await replyNotice(
-        interaction,
-        'WhatsApp Group Authorized',
-        `Added \`${norm}\` to authorized groups.`,
-        0x57f287
-      );
-      return;
-    }
-
-    if (sub === 'community') {
-      const norm = await waManager.groupSettings.addAllowedCommunity(rawJid);
-      await replyNotice(
-        interaction,
-        'WhatsApp Community Authorized',
-        `Added community \`${norm}\`. All subgroups linked to this community are now authorized.`,
-        0x57f287
-      );
-      return;
-    }
-
-    if (sub === 'remove') {
-      const removedG = await waManager.groupSettings.removeAllowedGroup(rawJid);
-      const removedC = await waManager.groupSettings.removeAllowedCommunity(rawJid);
-      const desc =
-        removedG || removedC
-          ? `Removed \`${rawJid}\` from runtime allowlist.`
-          : `\`${rawJid}\` was not in the runtime allowlist (check \`.env\` if configured statically).`;
-      await replyNotice(interaction, 'WhatsApp Allowlist Updated', desc);
-    }
+    const snapshot = await waManager.getStatusSnapshot();
+    const groups = await waManager.getParticipatingGroupsSnapshot();
+    await interaction.editReply({
+      components: [buildStatusContainer(config, snapshot, groups)],
+      flags: MessageFlags.IsComponentsV2,
+    });
   }
 
   function attachLiveLinkUpdater(

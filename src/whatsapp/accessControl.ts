@@ -7,6 +7,8 @@ export type ParsedCommand =
   | { kind: 'sticker_no_audio'; fitOverride?: StickerFit }
   | { kind: 'toggle_autosticker'; enabled?: boolean }
   | { kind: 'get_id' }
+  | { kind: 'ready' }
+  | { kind: 'unready' }
   | { kind: 'help' };
 
 export function parseBotCommand(text: string, prefixes: string[]): ParsedCommand | undefined {
@@ -43,6 +45,12 @@ export function parseBotCommand(text: string, prefixes: string[]): ParsedCommand
       return { kind: 'toggle_autosticker', enabled: false };
     }
     return { kind: 'toggle_autosticker' };
+  }
+  if (cmd === 'ready') {
+    return { kind: 'ready' };
+  }
+  if (cmd === 'unready') {
+    return { kind: 'unready' };
   }
   if (['id', 'jid', 'groupid'].includes(cmd)) {
     return { kind: 'get_id' };
@@ -86,40 +94,28 @@ export function isGroupAdminSender(
   });
 }
 
+/** A group is authorized only after the bot owner ran /ready in it (stored in the settings store). */
 export function isAuthorizedGroup(
   chatJid: string,
   metadata: GroupMetadata | undefined,
-  config: AppConfig,
-  store?: GroupSettingsStore
+  store: GroupSettingsStore
 ): boolean {
   const normalized = chatJid.toLowerCase();
-  if (config.allowedGroups.has(normalized)) return true;
-  if (store?.getRuntimeAllowedGroups().has(normalized)) return true;
+  if (store.getRuntimeAllowedGroups().has(normalized)) return true;
+  if (store.getRuntimeAllowedCommunities().has(normalized)) return true;
 
   const linkedParent = metadata?.linkedParent?.toLowerCase();
-  if (linkedParent) {
-    if (config.allowedCommunities.has(linkedParent) || config.allowedGroups.has(linkedParent)) {
-      return true;
-    }
-    if (
-      store?.getRuntimeAllowedCommunities().has(linkedParent) ||
-      store?.getRuntimeAllowedGroups().has(linkedParent)
-    ) {
-      return true;
-    }
-  }
-
-  return false;
+  return Boolean(linkedParent && store.getRuntimeAllowedCommunities().has(linkedParent));
 }
 
 export function isChatAllowed(
   chatJid: string,
   metadata: GroupMetadata | undefined,
   config: AppConfig,
-  store?: GroupSettingsStore
+  store: GroupSettingsStore
 ): boolean {
   if (isJidGroup(chatJid)) {
-    return isAuthorizedGroup(chatJid, metadata, config, store);
+    return isAuthorizedGroup(chatJid, metadata, store);
   }
   return config.allowPrivateChats;
 }

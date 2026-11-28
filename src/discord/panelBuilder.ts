@@ -195,8 +195,8 @@ export function buildStatusContainer(
     `**Stickers Generated:** ${snapshot.stickersGenerated}`,
     `**FFmpeg Queue:** ${snapshot.activeJobs} active / ${snapshot.queuedJobs} queued`,
     `**Sticker Pack:** \`${config.stickerPackName}\` · \`${config.stickerAuthor}\``,
-    `**Authorized Groups (.env / runtime):** ${snapshot.allowedGroups.length > 0 ? snapshot.allowedGroups.map((g) => `\`${g}\``).join(', ') : '_None_'}`,
-    `**Authorized Communities:** ${snapshot.allowedCommunities.length > 0 ? snapshot.allowedCommunities.map((c) => `\`${c}\``).join(', ') : '_None_'}`,
+    `**Activated Groups:** ${snapshot.allowedGroups.length > 0 ? snapshot.allowedGroups.map((g) => `\`${g}\``).join(', ') : '_None — send /ready in a WhatsApp group_'}`,
+    `**Activated Communities:** ${snapshot.allowedCommunities.length > 0 ? snapshot.allowedCommunities.map((c) => `\`${c}\``).join(', ') : '_None_'}`,
   ];
 
   const container = new ContainerBuilder()

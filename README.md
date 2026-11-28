@@ -53,7 +53,7 @@ Copy-Item .env.example .env
 Configura las variables principales en `.env`:
 
 - **Discord:** `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DISCORD_ALLOWED_GUILD_IDS`, `DISCORD_ALLOWED_ROLE_ID`, `DISCORD_BANNER_PATH=./assets/nobody.gif`.
-- **WhatsApp:** `ALLOWED_GROUPS` o `ALLOWED_COMMUNITIES` (también puedes agregarlos desde Discord con `/wagroup allow` o `/wagroup community`), `STICKER_PACK_NAME`, `STICKER_AUTHOR`.
+- **WhatsApp:** `STICKER_PACK_NAME`, `STICKER_AUTHOR` (los grupos se activan con `/ready`, sin tocar el `.env`).
 
 ---
 
@@ -73,7 +73,15 @@ npm start
 1. Invita el bot al servidor autorizado (`DISCORD_ALLOWED_GUILD_IDS`, solo necesita permisos para enviar mensajes, adjuntar archivos y usar comandos slash; no requiere *Privileged Intents*).
 2. Un administrador ejecuta `/setuppanel` en el canal donde quedará el panel permanente.
 3. Los usuarios con el rol `DISCORD_ALLOWED_ROLE_ID` pueden pulsar **Generate QR Code** (4K) o **Pairing Code** para vincular WhatsApp.
-4. Una vez conectado, usa **Check Status** o `/wagroup list` para ver los IDs `@g.us` de tus grupos/comunidades y autorizarlos con `/wagroup allow` o `/wagroup community` (o en `.env`).
+4. Una vez conectado, ve al grupo de WhatsApp donde quieras usar el bot y escribe **`/ready`** (ver abajo). No hace falta copiar IDs ni tocar el `.env`.
+
+### Activar un grupo con `/ready`
+
+- Escribe `/ready` dentro del grupo (o de la comunidad) desde **tu cuenta vinculada** (o un número de `OWNER_JIDS`). Nadie más puede activarlo.
+- El grupo queda en la whitelist y se guarda en `data/group-settings.json`.
+- `/unready` lo desactiva. Fuera de los grupos activados el bot no responde.
+- Si lo ejecutas en la comunidad padre, quedan activados todos sus subgrupos.
+- En Discord, `/wagroup list` (o **Check Status**) muestra los grupos activados.
 
 ### Comandos en WhatsApp
 

@@ -8,8 +8,6 @@ export interface AppConfig {
   pairingPhoneNumber: string;
   authDir: string;
   dataDir: string;
-  allowedGroups: Set<string>;
-  allowedCommunities: Set<string>;
   allowPrivateChats: boolean;
   ownerUsers: Set<string>;
   autoStickerInAllowedGroups: boolean;
@@ -100,8 +98,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     pairingPhoneNumber: pairingDigits,
     authDir: path.resolve(env.AUTH_DIR?.trim() || './auth_info'),
     dataDir: path.resolve(env.DATA_DIR?.trim() || './data'),
-    allowedGroups: new Set(parseCsv(env.ALLOWED_GROUPS).map(normalizeGroupJid).filter(Boolean)),
-    allowedCommunities: new Set(parseCsv(env.ALLOWED_COMMUNITIES).map(normalizeGroupJid).filter(Boolean)),
     allowPrivateChats: parseBool(env.ALLOW_PRIVATE_CHATS, false),
     ownerUsers: new Set(parseCsv(env.OWNER_JIDS).map(normalizeUserIdentifier).filter(Boolean)),
     autoStickerInAllowedGroups: parseBool(env.AUTO_STICKER_IN_ALLOWED_GROUPS, true),

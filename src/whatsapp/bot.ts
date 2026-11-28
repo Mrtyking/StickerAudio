@@ -284,15 +284,8 @@ export class WhatsAppManager extends EventEmitter {
   }
 
   async getStatusSnapshot(): Promise<WhatsAppStatusSnapshot> {
-    const allowedGroups = Array.from(
-      new Set([...this.config.allowedGroups, ...this.groupSettings.getRuntimeAllowedGroups()])
-    );
-    const allowedCommunities = Array.from(
-      new Set([
-        ...this.config.allowedCommunities,
-        ...this.groupSettings.getRuntimeAllowedCommunities(),
-      ])
-    );
+    const allowedGroups = Array.from(this.groupSettings.getRuntimeAllowedGroups());
+    const allowedCommunities = Array.from(this.groupSettings.getRuntimeAllowedCommunities());
 
     return {
       status: this.status,
@@ -654,14 +647,10 @@ export class WhatsAppManager extends EventEmitter {
         this.logger.info(`  [${roleTag}] [${authorized}] "${g.subject}" -> ${g.id}`);
       }
       if (
-        this.config.allowedGroups.size === 0 &&
-        this.config.allowedCommunities.size === 0 &&
         this.groupSettings.getRuntimeAllowedGroups().size === 0 &&
         this.groupSettings.getRuntimeAllowedCommunities().size === 0
       ) {
-        this.logger.warn(
-          'No hay grupos/comunidades autorizados aún. Usa Check Status en Discord, /wagroup allow o #id en WhatsApp.'
-        );
+        this.logger.warn('No hay grupos activados aún. Escribe /ready en el grupo donde quieras usar el bot.');
       }
     } catch (err) {
       this.logger.warn({ err }, 'No se pudo listar los grupos al iniciar');
@@ -690,11 +679,37 @@ export class WhatsAppManager extends EventEmitter {
         `*ID de este chat:* \`${chatJid}\``,
         ...(groupMeta?.subject ? [`*Nombre:* ${groupMeta.subject}`] : []),
         ...(groupMeta?.linkedParent
-          ? [`*Comunidad padre (ALLOWED_COMMUNITIES):* \`${groupMeta.linkedParent}\``]
+          ? [`*Comunidad padre:* \`${groupMeta.linkedParent}\``]
           : []),
         `*Estado:* ${isChatAllowed(chatJid, groupMeta, this.config, this.groupSettings) ? 'Autorizado ✅' : 'No autorizado ⚠️'}`,
       ];
       await this.sendTextReply(sock, msg, lines.join('\n'));
+      return;
+    }
+
+    if (command?.kind === 'ready' || command?.kind === 'unready') {
+      // Only the owner of the linked WhatsApp account (or OWNER_JIDS) can activate/deactivate groups.
+      if (!isOwnerSender(msg, this.config)) return;
+      if (!isGroup) {
+        await this.sendTextReply(sock, msg, 'Usa este comando dentro de un grupo.');
+        return;
+      }
+      if (command.kind === 'ready') {
+        if (groupMeta?.isCommunity) {
+          await this.groupSettings.addAllowedCommunity(chatJid);
+        } else {
+          await this.groupSettings.addAllowedGroup(chatJid);
+        }
+        await this.sendTextReply(
+          sock,
+          msg,
+          '✅ *Grupo activado.* Envía un video o GIF y lo convierto en sticker con sonido (o usa `#s+a`).'
+        );
+      } else {
+        await this.groupSettings.removeAllowedGroup(chatJid);
+        await this.groupSettings.removeAllowedCommunity(chatJid);
+        await this.sendTextReply(sock, msg, '⛔ *Grupo desactivado.* Escribe /ready para activarlo otra vez.');
+      }
       return;
     }
 
