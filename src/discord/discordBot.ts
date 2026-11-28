@@ -26,6 +26,7 @@ import {
 } from './discordGuard.js';
 import {
   BANNER_ATTACHMENT_NAME,
+  buildActiveServersContainer,
   buildMainPanelContainer,
   buildNoticeContainer,
   buildPairingCodeContainer,
@@ -51,15 +52,11 @@ function buildSlashCommands() {
         .setRequired(false)
     );
 
-  const waGroup = new SlashCommandBuilder()
-    .setName('wagroup')
-    .setDescription('Show the WhatsApp groups activated with /ready')
-    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-    .addSubcommand((sub) =>
-      sub.setName('list').setDescription('List detected and activated WhatsApp groups')
-    );
+  const servers = new SlashCommandBuilder()
+    .setName('servers')
+    .setDescription('View the active WhatsApp groups and communities where the bot is running');
 
-  return [setupPanel.toJSON(), waGroup.toJSON()];
+  return [setupPanel.toJSON(), servers.toJSON()];
 }
 
 async function registerCommandsForGuild(
@@ -70,7 +67,7 @@ async function registerCommandsForGuild(
   logger: WhatsAppManager['logger']
 ): Promise<void> {
   await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body });
-  logger.info({ guildId }, 'Discord slash commands registered for whitelisted guild');
+  logger.debug(`Slash commands synced (guild ${guildId})`);
 }
 
 async function registerGuildCommands(
@@ -79,7 +76,7 @@ async function registerGuildCommands(
   logger: WhatsAppManager['logger']
 ): Promise<void> {
   if (!config.discordClientId) {
-    logger.warn('DISCORD_CLIENT_ID is empty; skipping automatic slash command registration.');
+    logger.warn('DISCORD_CLIENT_ID is missing; slash commands were not registered');
     return;
   }
   const rest = new REST({ version: '10' }).setToken(config.discordToken);
@@ -90,19 +87,15 @@ async function registerGuildCommands(
 
   for (const guildId of config.discordAllowedGuildIds) {
     if (!client.guilds.cache.has(guildId)) {
-      const inviteUrl = `https://discord.com/oauth2/authorize?client_id=${config.discordClientId}&permissions=2147535872&integration_type=0&scope=bot+applications.commands`;
-      logger.warn(
-        { guildId, inviteUrl },
-        'Bot is not currently a member of whitelisted guild. Invite it with bot + applications.commands scopes; commands will register automatically on join.'
-      );
+      logger.warn(`Bot not yet in whitelisted guild ${guildId} (commands will sync on join)`);
       continue;
     }
     try {
       await registerCommandsForGuild(rest, config.discordClientId, guildId, body, logger);
     } catch (err) {
       logger.error(
-        { err, guildId },
-        'Failed registering slash commands for guild (verify bot was invited with applications.commands scope)'
+        { err },
+        `Slash command registration failed (guild ${guildId})`
       );
     }
   }
@@ -134,7 +127,7 @@ export async function startDiscordBot(
   config: AppConfig,
   waManager: WhatsAppManager
 ): Promise<Client> {
-  const logger = waManager.logger;
+  const logger = waManager.logger.child({ scope: 'DISCORD' });
   const userCooldowns = new Map<string, number>();
 
   function isUserCoolingDown(userId: string, ms = 2500): boolean {
@@ -161,18 +154,16 @@ export async function startDiscordBot(
 
   async function enforceWhitelist(): Promise<void> {
     if (config.discordAllowedGuildIds.size === 0) {
-      logger.warn(
-        'DISCORD_ALLOWED_GUILD_IDS is empty! Interactions are blocked, but skipping auto-leave until configured.'
-      );
+      logger.warn('DISCORD_ALLOWED_GUILD_IDS is empty; interactions are blocked until configured');
       return;
     }
     for (const guild of client.guilds.cache.values()) {
       if (!isGuildAllowed(guild.id, config.discordAllowedGuildIds)) {
-        logger.warn({ guildId: guild.id, name: guild.name }, 'Leaving non-whitelisted Discord guild');
+        logger.warn(`Leaving unauthorized guild "${guild.name}" (${guild.id})`);
         try {
           await guild.leave();
         } catch (err) {
-          logger.error({ err, guildId: guild.id }, 'Failed leaving non-whitelisted guild');
+          logger.error({ err }, `Failed leaving unauthorized guild ${guild.id}`);
         }
       }
     }
@@ -268,21 +259,24 @@ export async function startDiscordBot(
     );
   }
 
-  async function handleWaGroupCommand(interaction: ChatInputCommandInteraction): Promise<void> {
-    if (!isAdminPermissions(interaction.memberPermissions)) {
+  async function handleServersCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    if (!canUseControlPanel(interaction.member, interaction.memberPermissions, config)) {
       await replyNotice(
         interaction,
-        'Permission Denied',
-        'Only server administrators can manage authorized WhatsApp groups.',
+        'Access Restricted',
+        'You do not have the required role to view active WhatsApp servers.',
         0xed4245
       );
       return;
     }
 
     await interaction.deferReply({ flags: V2_EPHEMERAL_FLAGS });
-    const snapshot = await waManager.getStatusSnapshot();
+    const [snapshot, groups] = await Promise.all([
+      waManager.getStatusSnapshot(),
+      waManager.getParticipatingGroupsSnapshot().catch(() => []),
+    ]);
     await interaction.editReply({
-      components: [buildStatusContainer(config, snapshot)],
+      components: [buildActiveServersContainer(config, snapshot, groups)],
       flags: MessageFlags.IsComponentsV2,
     });
   }
@@ -367,7 +361,7 @@ export async function startDiscordBot(
   }
 
   client.once('clientReady', async (readyClient) => {
-    logger.info({ tag: readyClient.user.tag }, 'Discord bot ready');
+    logger.info(`Ready as ${readyClient.user.tag}`);
     readyClient.user.setPresence({
       status: 'online',
       activities: [
@@ -382,18 +376,18 @@ export async function startDiscordBot(
     try {
       await registerGuildCommands(client, config, logger);
     } catch (err) {
-      logger.error({ err }, 'Failed registering Discord slash commands');
+      logger.error({ err }, 'Slash command sync failed');
     }
   });
 
   client.on('guildCreate', async (guild) => {
     if (!isGuildAllowed(guild.id, config.discordAllowedGuildIds)) {
       if (config.discordAllowedGuildIds.size > 0) {
-        logger.warn({ guildId: guild.id, name: guild.name }, 'Unauthorized guild joined; leaving immediately');
+        logger.warn(`Unauthorized guild joined "${guild.name}" (${guild.id}) — leaving`);
         try {
           await guild.leave();
         } catch (err) {
-          logger.error({ err, guildId: guild.id }, 'Failed leaving unauthorized guild');
+          logger.error({ err }, `Failed leaving unauthorized guild ${guild.id}`);
         }
       }
       return;
@@ -410,7 +404,7 @@ export async function startDiscordBot(
           logger
         );
       } catch (err) {
-        logger.error({ err, guildId: guild.id }, 'Failed registering slash commands on guild join');
+        logger.error({ err }, `Slash command registration failed on join (guild ${guild.id})`);
       }
     }
   });
@@ -433,8 +427,8 @@ export async function startDiscordBot(
       if (interaction.isChatInputCommand()) {
         if (interaction.commandName === 'setuppanel') {
           await handleSetupPanel(interaction);
-        } else if (interaction.commandName === 'wagroup') {
-          await handleWaGroupCommand(interaction);
+        } else if (interaction.commandName === 'servers') {
+          await handleServersCommand(interaction);
         }
         return;
       }
@@ -591,7 +585,7 @@ export async function startDiscordBot(
         }
       }
     } catch (err) {
-      logger.error({ err }, 'Unhandled Discord interaction error');
+      logger.error({ err }, `Interaction error (cmd/id: ${interaction.isCommand() ? interaction.commandName : 'component'})`);
       if (interaction.isRepliable()) {
         try {
           await replyNotice(

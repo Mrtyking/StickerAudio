@@ -5,6 +5,7 @@ import { loadConfig } from '../src/config.js';
 import { canUseControlPanel, isGuildAllowed, memberHasRole } from '../src/discord/discordGuard.js';
 import {
   BANNER_ATTACHMENT_NAME,
+  buildActiveServersContainer,
   buildMainPanelContainer,
   buildPairingCodeContainer,
   buildQrContainer,
@@ -97,6 +98,44 @@ test('panelBuilder generates valid Components V2 Container with MediaGallery and
   assert.equal(statusSerialized.includes('Activated Groups'), false);
   assert.equal(statusSerialized.includes('NexOAuth2'), true);
   assert.equal(serialized.includes('NexOAuth2'), true);
+
+  const serversJson = buildActiveServersContainer(
+    cfg,
+    {
+      status: 'connected',
+      userId: '14015385814:24@s.whatsapp.net',
+      userName: 'Owner',
+      connectedAt: Date.now(),
+      stickersGenerated: 5,
+      activeJobs: 0,
+      queuedJobs: 0,
+      hasSavedCreds: true,
+      allowedGroups: ['120363000000000001@g.us'],
+      allowedCommunities: [],
+    },
+    [
+      {
+        id: '120363000000000001@g.us',
+        subject: 'Sticker Group',
+        isCommunity: false,
+        memberCount: 24,
+        authorized: true,
+        autoStickerEnabled: true,
+      },
+      {
+        id: '120363000000000999@g.us',
+        subject: 'Private Blocked Chat',
+        isCommunity: false,
+        memberCount: 5,
+        authorized: false,
+        autoStickerEnabled: true,
+      },
+    ]
+  ).toJSON();
+  const serversSerialized = JSON.stringify(serversJson);
+  assert.equal(serversSerialized.includes('Sticker Group'), true);
+  assert.equal(serversSerialized.includes('Private Blocked Chat'), false);
+  assert.equal(serversSerialized.includes('NexOAuth2'), true);
 });
 
 test('src/ contains zero hardcoded emoji characters', async () => {

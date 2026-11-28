@@ -18,9 +18,10 @@ import makeWASocket, {
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import pino from 'pino';
+import type pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import type { AppConfig, StickerFit } from '../config.js';
+import { normalizeUserIdentifier, type AppConfig, type StickerFit } from '../config.js';
+import { createAppLogger, createSilentLogger } from '../logger.js';
 import { convertToStickerMedia } from '../media/converter.js';
 import {
   isAuthorizedGroup,
@@ -56,6 +57,7 @@ export interface WhatsAppGroupSummary {
   subject: string;
   isCommunity: boolean;
   linkedParent?: string;
+  memberCount: number;
   authorized: boolean;
   autoStickerEnabled: boolean;
 }
@@ -203,6 +205,9 @@ function extractVisualFromContent(
 export class WhatsAppManager extends EventEmitter {
   readonly groupSettings: GroupSettingsStore;
   readonly logger: pino.Logger;
+  private readonly waLog: pino.Logger;
+  private readonly mediaLog: pino.Logger;
+  private readonly baileysLog: pino.Logger;
   private readonly jobQueue: AsyncConcurrencyQueue;
   private readonly botSentMessageIds = new BoundedIdSet();
   private readonly sentMessagesCache = new Map<string, proto.IMessage>();
@@ -223,15 +228,10 @@ export class WhatsAppManager extends EventEmitter {
   constructor(private readonly config: AppConfig, logger?: pino.Logger) {
     super();
     installSoundStickerProtoPatch();
-    this.logger =
-      logger ??
-      pino({
-        level: config.logLevel,
-        transport: {
-          target: 'pino-pretty',
-          options: { colorize: true, translateTime: 'SYS:HH:MM:ss', ignore: 'pid,hostname' },
-        },
-      });
+    this.logger = logger ?? createAppLogger(config.logLevel);
+    this.waLog = this.logger.child({ scope: 'WHATSAPP' });
+    this.mediaLog = this.logger.child({ scope: 'MEDIA' });
+    this.baileysLog = createSilentLogger();
     this.groupSettings = new GroupSettingsStore(config.dataDir);
     this.jobQueue = new AsyncConcurrencyQueue(config.maxConcurrentJobs);
   }
@@ -279,6 +279,7 @@ export class WhatsAppManager extends EventEmitter {
           subject: g.subject,
           isCommunity: Boolean(g.isCommunity),
           linkedParent: g.linkedParent,
+          memberCount: g.size ?? g.participants?.length ?? 0,
           authorized: isChatAllowed(g.id, g, this.config, this.groupSettings),
           autoStickerEnabled: true,
         };
@@ -377,7 +378,7 @@ export class WhatsAppManager extends EventEmitter {
     });
 
     const code = await sock.requestPairingCode(sanitized);
-    this.logger.info({ phone: `+${sanitized}` }, 'Pairing Code generado para Discord');
+    this.waLog.debug(`Pairing code generated for +${sanitized}`);
     this.emit('pairing-code', code);
     return code;
   }
@@ -409,6 +410,7 @@ export class WhatsAppManager extends EventEmitter {
     this.latestQr = undefined;
     this.groupMetaCache.clear();
     await fs.rm(this.config.authDir, { recursive: true, force: true });
+    this.waLog.info('Session disconnected manually and credentials cleared');
     this.emit('disconnected', 'manual');
   }
 
@@ -482,24 +484,25 @@ export class WhatsAppManager extends EventEmitter {
         const fallback = await fetchLatestBaileysVersion();
         version = fallback.version;
       }
-      this.logger.info({ version, live: liveWeb.isLatest }, 'Usando versión de WhatsApp Web');
+      this.waLog.debug(`Using WA Web v${version.join('.')}`);
     } catch (err) {
-      this.logger.warn({ err }, 'No se pudo consultar la última versión de WA Web; usando versión por defecto');
+      this.waLog.warn({ err }, 'Could not fetch latest WA Web version; using built-in fallback');
     }
-
-    const baileysLogger = this.logger.child({ module: 'baileys' }, { level: 'warn' });
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+        keys: makeCacheableSignalKeyStore(state.keys, this.baileysLog),
       },
-      logger: baileysLogger,
+      logger: this.baileysLog,
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
-      shouldSyncHistoryMessage: () => false,
+      shouldSyncHistoryMessage: ({ syncType }) =>
+        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        syncType === proto.HistorySync.HistorySyncType.PUSH_NAME ||
+        syncType === proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA,
       getMessage: async (key) => (key.id ? this.sentMessagesCache.get(key.id) : undefined),
       cachedGroupMetadata: async (jid) => this.groupMetaCache.get(jid)?.meta,
     });
@@ -510,7 +513,7 @@ export class WhatsAppManager extends EventEmitter {
 
     sock.ev.on('creds.update', () => {
       credsSaveChain = credsSaveChain.then(() => saveCreds()).catch((err) => {
-        this.logger.error({ err }, 'Error guardando credenciales de WhatsApp');
+        this.waLog.error({ err }, 'Failed saving WhatsApp credentials');
       });
     });
 
@@ -530,10 +533,10 @@ export class WhatsAppManager extends EventEmitter {
 
       if (qr) {
         this.latestQr = qr;
-        this.logger.info('Nuevo código QR generado por WhatsApp');
+        this.waLog.debug('QR refreshed');
         this.emit('qr', qr);
         if (this.printTerminalQr && !opts.pairingPhone) {
-          this.logger.info('Escanea este código QR con WhatsApp (Dispositivos vinculados):');
+          this.waLog.info('Scan this QR code in WhatsApp > Linked Devices:');
           qrcode.generate(qr, { small: true });
         }
       }
@@ -549,11 +552,11 @@ export class WhatsAppManager extends EventEmitter {
           if (epoch !== this.sessionEpoch) return;
           try {
             const code = await sock.requestPairingCode(opts.pairingPhone);
-            this.logger.info(`Código de emparejamiento (Pairing Code): ${code}`);
+            this.waLog.info(`Pairing Code: ${code}`);
             this.emit('pairing-code', code);
           } catch (err) {
             pairingRequested = false;
-            this.logger.error({ err }, 'Error solicitando Pairing Code');
+            this.waLog.error({ err }, 'Pairing code request failed');
           }
         }, 1500);
       }
@@ -563,9 +566,13 @@ export class WhatsAppManager extends EventEmitter {
         this.status = 'connected';
         this.connectedAt = Date.now();
         this.latestQr = undefined;
-        this.logger.info({ user: sock.user?.id }, 'Bot de WhatsApp conectado');
+        const account = sock.user?.id ? `+${normalizeUserIdentifier(sock.user.id)}` : 'linked';
+        const activeCount =
+          this.groupSettings.getRuntimeAllowedGroups().size +
+          this.groupSettings.getRuntimeAllowedCommunities().size;
+        this.waLog.info(`Connected (${account}) | Authorized groups: ${activeCount}`);
         this.emit('connected', { userId: sock.user?.id, userName: sock.user?.name });
-        await this.printParticipatingGroups();
+        void this.warmGroupCacheSilently();
       } else if (connection === 'close') {
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
@@ -575,9 +582,7 @@ export class WhatsAppManager extends EventEmitter {
         await credsSaveChain;
 
         if (loggedOut) {
-          this.logger.error(
-            `Sesión cerrada (${statusCode}). Se limpiarán las credenciales de "${this.config.authDir}".`
-          );
+          this.waLog.warn(`Session logged out from device (code ${statusCode}) — credentials cleared`);
           await fs.rm(this.config.authDir, { recursive: true, force: true });
           this.emit('closed', `loggedOut:${statusCode}`);
           return;
@@ -597,7 +602,11 @@ export class WhatsAppManager extends EventEmitter {
         const delayMs = isRestartRequired
           ? 250
           : Math.min(30_000, 1500 * Math.min(this.reconnectAttempts, 10));
-        this.logger.warn({ statusCode, delayMs, saved }, 'Conexión WhatsApp cerrada; reconectando...');
+        if (!isRestartRequired) {
+          this.waLog.warn(
+            `Disconnected (code ${statusCode ?? 'network'}) — reconnecting in ${(delayMs / 1000).toFixed(1)}s`
+          );
+        }
         this.reconnectTimer = setTimeout(() => {
           if (epoch !== this.sessionEpoch) return;
           void this.connectInternal({ pairingPhone: saved ? '' : opts.pairingPhone });
@@ -609,7 +618,7 @@ export class WhatsAppManager extends EventEmitter {
       if (epoch !== this.sessionEpoch || type !== 'notify') return;
       for (const msg of messages) {
         void this.processIncomingMessage(sock, msg).catch((err) => {
-          this.logger.error({ err }, 'Error no controlado procesando mensaje');
+          this.waLog.error({ err }, `Unhandled message error (${msg.key.remoteJid ?? 'unknown'})`);
         });
       }
     });
@@ -633,7 +642,7 @@ export class WhatsAppManager extends EventEmitter {
       this.groupMetaCache.set(groupJid, { meta, fetchedAt: Date.now() });
       return meta;
     } catch (err) {
-      this.logger.warn({ err, groupJid }, 'No se pudo obtener metadata del grupo');
+      this.waLog.warn({ err }, `Group metadata fetch failed (${groupJid})`);
       return undefined;
     }
   }
@@ -646,7 +655,7 @@ export class WhatsAppManager extends EventEmitter {
       });
       this.rememberSentMessage(sent);
     } catch (err) {
-      this.logger.debug({ err, emoji }, 'No se pudo enviar reacción');
+      this.waLog.debug({ err }, 'Reaction skipped');
     }
   }
 
@@ -658,7 +667,7 @@ export class WhatsAppManager extends EventEmitter {
       this.rememberSentMessage(sent);
       return true;
     } catch (err) {
-      this.logger.debug({ err, jid }, 'No se pudo borrar el mensaje original');
+      this.waLog.debug({ err }, 'Source message delete skipped');
       return false;
     }
   }
@@ -670,27 +679,11 @@ export class WhatsAppManager extends EventEmitter {
     this.rememberSentMessage(sent);
   }
 
-  private async printParticipatingGroups(): Promise<void> {
+  private async warmGroupCacheSilently(): Promise<void> {
     try {
-      const groups = await this.getParticipatingGroupsSnapshot();
-      this.logger.info(`Grupos y comunidades detectados (${groups.length}):`);
-      for (const g of groups) {
-        const roleTag = g.isCommunity
-          ? 'COMUNIDAD'
-          : g.linkedParent
-            ? `SUBGRUPO (comunidad: ${g.linkedParent})`
-            : 'GRUPO';
-        const authorized = g.authorized ? 'AUTORIZADO' : 'bloqueado';
-        this.logger.info(`  [${roleTag}] [${authorized}] "${g.subject}" -> ${g.id}`);
-      }
-      if (
-        this.groupSettings.getRuntimeAllowedGroups().size === 0 &&
-        this.groupSettings.getRuntimeAllowedCommunities().size === 0
-      ) {
-        this.logger.warn('No hay grupos activados aún. Escribe /ready como admin en el grupo donde quieras usar el bot.');
-      }
+      await this.getParticipatingGroupsSnapshot();
     } catch (err) {
-      this.logger.warn({ err }, 'No se pudo listar los grupos al iniciar');
+      this.waLog.debug({ err }, 'Initial group cache warmup skipped');
     }
   }
 
@@ -780,7 +773,7 @@ export class WhatsAppManager extends EventEmitter {
           msg,
           `*Grupo autorizado.*\nCualquier miembro o administrador que envíe un video o GIF (máx. *${this.config.maxDurationSeconds}s*) recibirá su Sticker con Sonido automáticamente. Escribe \`/ayuda\` para ver los detalles.`
         );
-        this.logger.info({ chatJid }, 'Grupo autorizado con /ready');
+        this.waLog.debug(`Group authorized via /ready (${chatJid})`);
       } else {
         if (!alreadyAuthorized) {
           await this.sendTextReply(sock, msg, '*Este grupo no se encuentra autorizado actualmente.*');
@@ -789,7 +782,7 @@ export class WhatsAppManager extends EventEmitter {
         await this.groupSettings.removeAllowedGroup(chatJid);
         await this.groupSettings.removeAllowedCommunity(chatJid);
         await this.sendTextReply(sock, msg, '*Grupo desactivado.* Escribe `/ready` para volver a autorizarlo.');
-        this.logger.info({ chatJid }, 'Grupo desactivado con /unready');
+        this.waLog.debug(`Group deactivated via /unready (${chatJid})`);
       }
       return;
     }
@@ -834,7 +827,7 @@ export class WhatsAppManager extends EventEmitter {
           'buffer',
           {},
           {
-            logger: this.logger.child({ module: 'baileys' }, { level: 'warn' }),
+            logger: this.baileysLog,
             reuploadRequest: sock.updateMediaMessage,
           }
         );
@@ -859,7 +852,7 @@ export class WhatsAppManager extends EventEmitter {
           quoted: this.config.deleteSourceMessage ? undefined : msg,
           ephemeralExpiration,
           emoji: this.config.stickerEmoji,
-          logger: this.logger.child({ module: 'baileys' }, { level: 'warn' }),
+          logger: this.baileysLog,
         });
         this.rememberSentMessage(sent);
         this.stickersGenerated++;
@@ -873,18 +866,11 @@ export class WhatsAppManager extends EventEmitter {
           await this.safeReact(sock, msg, this.config.reactDone);
         }
 
-        this.logger.info(
-          {
-            chatJid,
-            withSound: Boolean(converted.oggBuffer),
-            webpBytes: converted.webpBuffer.length,
-            oggBytes: converted.oggBuffer?.length ?? 0,
-            ms: Date.now() - t0,
-          },
-          'Sticker enviado correctamente'
+        this.mediaLog.debug(
+          `Sticker sent (${chatJid}) in ${Date.now() - t0}ms | webp=${converted.webpBuffer.length}B ogg=${converted.oggBuffer?.length ?? 0}B`
         );
       } catch (err) {
-        this.logger.error({ err, chatJid }, 'Error procesando media para sticker');
+        this.mediaLog.error({ err }, `Sticker conversion failed (${chatJid})`);
         await this.safeReact(sock, msg, this.config.reactError);
         const detail = err instanceof Error ? err.message : 'Error inesperado al convertir el archivo';
         await this.sendTextReply(sock, msg, `No se pudo crear el sticker: ${detail}`);

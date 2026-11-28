@@ -9,7 +9,7 @@
         "build": "tsc",
         "start": "tsx src/index.ts",
         "typecheck": "tsc --noEmit",
-        "test": "node --import tsx --test test/accessControl.test.ts test/discordPanel.test.ts test/soundStickerProto.test.ts test/webpExif.test.ts",
+        "test": "node --import tsx --test test/accessControl.test.ts test/discordPanel.test.ts test/logger.test.ts test/soundStickerProto.test.ts test/webpExif.test.ts",
         "start:dist": "node dist/index.js"
     },
     "keywords": [

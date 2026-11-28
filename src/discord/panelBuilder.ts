@@ -10,7 +10,7 @@ import {
   TextDisplayBuilder,
 } from 'discord.js';
 import type { AppConfig } from '../config.js';
-import type { WhatsAppStatusSnapshot } from '../whatsapp/bot.js';
+import type { WhatsAppGroupSummary, WhatsAppStatusSnapshot } from '../whatsapp/bot.js';
 
 export const PANEL_BUTTON_IDS = {
   QR: 'wa_panel:qr',
@@ -223,6 +223,83 @@ export function buildStatusContainer(
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
     .addSeparatorComponents(createDivider())
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${BRAND_FOOTER}`));
+}
+
+export function buildActiveServersContainer(
+  config: AppConfig,
+  snapshot: WhatsAppStatusSnapshot,
+  groups: WhatsAppGroupSummary[]
+): ContainerBuilder {
+  const activeGroups = groups.filter((g) => g.authorized);
+  const statusBadge =
+    snapshot.status === 'connected'
+      ? '`ONLINE`'
+      : snapshot.status === 'connecting'
+        ? '`CONNECTING`'
+        : '`OFFLINE`';
+
+  const accountText = snapshot.userId
+    ? `\`${snapshot.userId.split(':')[0]}@s.whatsapp.net\``
+    : 'No account linked';
+
+  const storedTotal = snapshot.allowedGroups.length + snapshot.allowedCommunities.length;
+  const runningCount = snapshot.status === 'connected' ? activeGroups.length : storedTotal;
+
+  const headerLines = [
+    `### ${config.discordPanelTitle} — Active WhatsApp Servers`,
+    '-# Authorized WhatsApp groups & communities currently running Sound Stickers',
+    '',
+    `\`STATE\` **Session:** ${statusBadge} (${accountText})`,
+    `\`ACTIVE\` **Authorized Servers:** \`${runningCount}\``,
+  ];
+
+  let bodyText: string;
+  if (snapshot.status !== 'connected') {
+    bodyText =
+      storedTotal > 0
+        ? [
+            '`STANDBY` **WhatsApp Offline** — Link the session from `/setuppanel` to view live group names.',
+            ...snapshot.allowedGroups
+              .slice(0, 15)
+              .map((jid, idx) => `\`${String(idx + 1).padStart(2, '0')}\` \`${jid}\` · \`GROUP\``),
+            ...snapshot.allowedCommunities
+              .slice(0, 10)
+              .map((jid, idx) => `\`C${idx + 1}\` \`${jid}\` · \`COMMUNITY\``),
+          ].join('\n')
+        : '`NONE` **No Active Servers** — Link WhatsApp and send `/ready` as admin inside a group.';
+  } else if (activeGroups.length === 0) {
+    bodyText =
+      '`NONE` **No Active Servers Yet** — Send `/ready` as group admin inside any WhatsApp group where the bot is present.';
+  } else {
+    const visible = activeGroups.slice(0, 15);
+    const entries = visible.map((g, idx) => {
+      const num = String(idx + 1).padStart(2, '0');
+      const kindBadge = g.isCommunity
+        ? '`COMMUNITY`'
+        : g.linkedParent
+          ? '`SUBGROUP`'
+          : '`GROUP`';
+      const safeName = g.subject.replace(/[`\r\n]+/g, ' ').trim() || 'Unnamed Group';
+      const membersInfo = g.memberCount > 0 ? `Members: \`${g.memberCount}\`  •  ` : '';
+      return `\`${num}\` **${safeName}** · ${kindBadge}\n-# ${membersInfo}ID: \`${g.id}\``;
+    });
+    if (activeGroups.length > visible.length) {
+      entries.push(`-# ...and ${activeGroups.length - visible.length} more active servers`);
+    }
+    bodyText = entries.join('\n\n');
+  }
+
+  return new ContainerBuilder()
+    .setAccentColor(snapshot.status === 'connected' ? 0x57f287 : config.discordAccentColor)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerLines.join('\n')))
+    .addSeparatorComponents(createDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyText))
+    .addSeparatorComponents(createDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `-# Manage authorization in WhatsApp with /ready and /unready  •  ${BRAND_FOOTER}`
+      )
+    );
 }
 
 export function buildNoticeContainer(

@@ -6,12 +6,9 @@ Bot de WhatsApp + panel de control en **Discord Components V2** construido con *
 
 ## Características
 
-- **Panel Discord Components V2 (`/setuppanel`):**
-  - Contenedor V2 en inglés con banner animado (`assets/nobody.gif`), estado personalizado `https://nexoauth2.com/`, pie de página `by NexOAuth2` y botones integrados:
-    - **Generate QR Code:** genera un código **QR en 4K (`3840×3840` PNG)** efímero y detecta automáticamente si ya existe una sesión vinculada para evitar duplicados o spam.
-    - **Pairing Code:** abre un modal para ingresar el número telefónico y entrega un código de vinculación de 8 caracteres.
-    - **Check Status:** muestra estado en vivo, dispositivo vinculado, uptime y cola paralela de FFmpeg.
-    - **Disconnect:** cierra sesión en WhatsApp y limpia las credenciales guardadas.
+- **Panel y Comandos Discord Components V2 (`/setuppanel` y `/servers`):**
+  - `/setuppanel`: despliega el contenedor V2 en inglés con banner animado (`assets/nobody.gif`), estado personalizado `https://nexoauth2.com/`, pie de página `by NexOAuth2` y botones integrados (**Generate QR Code**, **Pairing Code**, **Check Status**, **Disconnect**).
+  - `/servers`: muestra en tiempo real los grupos y comunidades de WhatsApp donde el bot está autorizado y funcionando (nombre del grupo, tipo, miembros e ID), ocultando cualquier chat no autorizado.
 - **Seguridad y Anti-Spam:**
   - **Server Whitelist (`DISCORD_ALLOWED_GUILD_IDS`):** soporta uno o varios servidores autorizados de Discord simultáneamente; si el bot es añadido a un servidor no autorizado, se sale automáticamente.
   - **Control por Rol (`DISCORD_ALLOWED_ROLE_ID`):** solo miembros con el rol configurado (o administradores) pueden usar el panel.
