@@ -4,6 +4,7 @@ import path from 'node:path';
 export type StickerFit = 'contain' | 'cover';
 
 export interface AppConfig {
+  // WhatsApp settings
   pairingPhoneNumber: string;
   authDir: string;
   dataDir: string;
@@ -27,6 +28,17 @@ export interface AppConfig {
   ffmpegPath: string;
   ffprobePath: string;
   logLevel: string;
+
+  // Discord settings
+  discordToken: string;
+  discordClientId: string;
+  discordClientSecret: string;
+  discordAllowedGuildIds: Set<string>;
+  discordAllowedRoleId: string;
+  discordBannerPath: string;
+  discordAccentColor: number;
+  discordPanelTitle: string;
+  discordQrWidth: number;
 }
 
 function parseBool(value: string | undefined, fallback: boolean): boolean {
@@ -37,10 +49,20 @@ function parseBool(value: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
-function parsePositiveInt(value: string | undefined, fallback: number, min = 1, max = 300): number {
+function parsePositiveInt(value: string | undefined, fallback: number, min = 1, max = 10_000): number {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isFinite(parsed) || Number.isNaN(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
+}
+
+function parseColorHex(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const cleaned = value.trim().replace(/^#|^0x/i, '');
+  const parsed = Number.parseInt(cleaned, 16);
+  if (!Number.isFinite(parsed) || Number.isNaN(parsed) || parsed < 0 || parsed > 0xffffff) {
+    return fallback;
+  }
+  return parsed;
 }
 
 function parseCsv(value: string | undefined): string[] {
@@ -98,5 +120,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ffmpegPath: env.FFMPEG_PATH?.trim() || 'ffmpeg',
     ffprobePath: env.FFPROBE_PATH?.trim() || 'ffprobe',
     logLevel: env.LOG_LEVEL?.trim() || 'info',
+
+    discordToken: (env.DISCORD_TOKEN ?? '').trim(),
+    discordClientId: (env.DISCORD_CLIENT_ID ?? '').trim(),
+    discordClientSecret: (env.DISCORD_CLIENT_SECRET ?? '').trim(),
+    discordAllowedGuildIds: new Set(parseCsv(env.DISCORD_ALLOWED_GUILD_IDS)),
+    discordAllowedRoleId: (env.DISCORD_ALLOWED_ROLE_ID ?? '').trim(),
+    discordBannerPath: path.resolve(env.DISCORD_BANNER_PATH?.trim() || './assets/nobody.gif'),
+    discordAccentColor: parseColorHex(env.DISCORD_ACCENT_COLOR, 0x5865f2),
+    discordPanelTitle: (env.DISCORD_PANEL_TITLE ?? 'StickerAudio Sync').trim() || 'StickerAudio Sync',
+    discordQrWidth: parsePositiveInt(env.DISCORD_QR_WIDTH, 3840, 512, 4096),
   };
 }

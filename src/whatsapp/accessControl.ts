@@ -1,6 +1,6 @@
-import { isJidGroup, type GroupMetadata } from '@whiskeysockets/baileys';
+import { isJidGroup, type GroupMetadata, type WAMessage } from '@whiskeysockets/baileys';
 import { normalizeUserIdentifier, type AppConfig, type StickerFit } from '../config.js';
-import type { WAMessage } from '@whiskeysockets/baileys';
+import type { GroupSettingsStore } from './groupSettings.js';
 
 export type ParsedCommand =
   | { kind: 'sticker_with_audio'; fitOverride?: StickerFit }
@@ -89,16 +89,25 @@ export function isGroupAdminSender(
 export function isAuthorizedGroup(
   chatJid: string,
   metadata: GroupMetadata | undefined,
-  config: AppConfig
+  config: AppConfig,
+  store?: GroupSettingsStore
 ): boolean {
   const normalized = chatJid.toLowerCase();
   if (config.allowedGroups.has(normalized)) return true;
+  if (store?.getRuntimeAllowedGroups().has(normalized)) return true;
 
   const linkedParent = metadata?.linkedParent?.toLowerCase();
-  if (linkedParent && config.allowedCommunities.has(linkedParent)) return true;
-
-  // Also allow if the community JID itself was pasted into ALLOWED_GROUPS.
-  if (linkedParent && config.allowedGroups.has(linkedParent)) return true;
+  if (linkedParent) {
+    if (config.allowedCommunities.has(linkedParent) || config.allowedGroups.has(linkedParent)) {
+      return true;
+    }
+    if (
+      store?.getRuntimeAllowedCommunities().has(linkedParent) ||
+      store?.getRuntimeAllowedGroups().has(linkedParent)
+    ) {
+      return true;
+    }
+  }
 
   return false;
 }
@@ -106,10 +115,11 @@ export function isAuthorizedGroup(
 export function isChatAllowed(
   chatJid: string,
   metadata: GroupMetadata | undefined,
-  config: AppConfig
+  config: AppConfig,
+  store?: GroupSettingsStore
 ): boolean {
   if (isJidGroup(chatJid)) {
-    return isAuthorizedGroup(chatJid, metadata, config);
+    return isAuthorizedGroup(chatJid, metadata, config, store);
   }
   return config.allowPrivateChats;
 }

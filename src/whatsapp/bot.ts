@@ -14,6 +14,9 @@ import makeWASocket, {
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import type { AppConfig, StickerFit } from '../config.js';
@@ -30,6 +33,30 @@ import {
   unwrapExtendedMessageContent,
 } from './soundStickerProto.js';
 import { sendConvertedSticker } from './soundStickerSender.js';
+
+export type WhatsAppConnectionStatus = 'disconnected' | 'connecting' | 'connected';
+
+export interface WhatsAppStatusSnapshot {
+  status: WhatsAppConnectionStatus;
+  userId?: string;
+  userName?: string;
+  connectedAt?: number;
+  stickersGenerated: number;
+  activeJobs: number;
+  queuedJobs: number;
+  hasSavedCreds: boolean;
+  allowedGroups: string[];
+  allowedCommunities: string[];
+}
+
+export interface WhatsAppGroupSummary {
+  id: string;
+  subject: string;
+  isCommunity: boolean;
+  linkedParent?: string;
+  authorized: boolean;
+  autoStickerEnabled: boolean;
+}
 
 interface VisualMediaRef {
   kind: 'video' | 'image' | 'sticker';
@@ -50,6 +77,14 @@ class AsyncConcurrencyQueue {
   private readonly pending: Array<() => void> = [];
 
   constructor(private readonly maxConcurrency: number) {}
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  get queuedCount(): number {
+    return this.pending.length;
+  }
 
   async run<T>(task: () => Promise<T>): Promise<T> {
     if (this.active >= this.maxConcurrency) {
@@ -201,102 +236,454 @@ function extractAudioFromContent(
   return undefined;
 }
 
-export async function startStickerAudioBot(config: AppConfig): Promise<void> {
-  installSoundStickerProtoPatch();
+export class WhatsAppManager extends EventEmitter {
+  readonly groupSettings: GroupSettingsStore;
+  readonly logger: pino.Logger;
+  private readonly jobQueue: AsyncConcurrencyQueue;
+  private readonly botSentMessageIds = new BoundedIdSet();
+  private readonly groupMetaCache = new Map<string, { meta: GroupMetadata; fetchedAt: number }>();
 
-  const logger = pino({
-    level: config.logLevel,
-    transport: {
-      target: 'pino-pretty',
-      options: { colorize: true, translateTime: 'SYS:HH:MM:ss', ignore: 'pid,hostname' },
-    },
-  });
+  private currentSock: WASocket | undefined;
+  private status: WhatsAppConnectionStatus = 'disconnected';
+  private connectedAt: number | undefined;
+  private stickersGenerated = 0;
+  private reconnectAttempts = 0;
+  private reconnectTimer: NodeJS.Timeout | undefined;
+  private sessionEpoch = 0;
+  private latestQr: string | undefined;
+  private printTerminalQr = false;
 
-  const groupSettings = new GroupSettingsStore(config.dataDir);
-  await groupSettings.load();
+  constructor(private readonly config: AppConfig, logger?: pino.Logger) {
+    super();
+    installSoundStickerProtoPatch();
+    this.logger =
+      logger ??
+      pino({
+        level: config.logLevel,
+        transport: {
+          target: 'pino-pretty',
+          options: { colorize: true, translateTime: 'SYS:HH:MM:ss', ignore: 'pid,hostname' },
+        },
+      });
+    this.groupSettings = new GroupSettingsStore(config.dataDir);
+    this.jobQueue = new AsyncConcurrencyQueue(config.maxConcurrentJobs);
+  }
 
-  const jobQueue = new AsyncConcurrencyQueue(config.maxConcurrentJobs);
-  const botSentMessageIds = new BoundedIdSet();
-  const groupMetaCache = new Map<string, { meta: GroupMetadata; fetchedAt: number }>();
+  async init(): Promise<void> {
+    await this.groupSettings.load();
+  }
 
-  let currentSock: WASocket | undefined;
-  let reconnectAttempts = 0;
+  async hasSavedSession(): Promise<boolean> {
+    try {
+      const raw = await fs.readFile(path.join(this.config.authDir, 'creds.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { registered?: boolean; me?: { id?: string } };
+      return Boolean(parsed.registered || parsed.me?.id);
+    } catch {
+      return false;
+    }
+  }
 
-  async function getGroupMeta(sock: WASocket, groupJid: string): Promise<GroupMetadata | undefined> {
-    const cached = groupMetaCache.get(groupJid);
+  async getStatusSnapshot(): Promise<WhatsAppStatusSnapshot> {
+    const allowedGroups = Array.from(
+      new Set([...this.config.allowedGroups, ...this.groupSettings.getRuntimeAllowedGroups()])
+    );
+    const allowedCommunities = Array.from(
+      new Set([
+        ...this.config.allowedCommunities,
+        ...this.groupSettings.getRuntimeAllowedCommunities(),
+      ])
+    );
+
+    return {
+      status: this.status,
+      userId: this.currentSock?.user?.id,
+      userName: this.currentSock?.user?.name,
+      connectedAt: this.connectedAt,
+      stickersGenerated: this.stickersGenerated,
+      activeJobs: this.jobQueue.activeCount,
+      queuedJobs: this.jobQueue.queuedCount,
+      hasSavedCreds: await this.hasSavedSession(),
+      allowedGroups,
+      allowedCommunities,
+    };
+  }
+
+  async getParticipatingGroupsSnapshot(): Promise<WhatsAppGroupSummary[]> {
+    if (!this.currentSock || this.status !== 'connected') return [];
+    const groups = await this.currentSock.groupFetchAllParticipating();
+    return Object.values(groups)
+      .map((g) => {
+        this.groupMetaCache.set(g.id, { meta: g, fetchedAt: Date.now() });
+        return {
+          id: g.id,
+          subject: g.subject,
+          isCommunity: Boolean(g.isCommunity),
+          linkedParent: g.linkedParent,
+          authorized: isChatAllowed(g.id, g, this.config, this.groupSettings),
+          autoStickerEnabled: this.groupSettings.isAutoStickerEnabled(
+            g.id,
+            this.config.autoStickerInAllowedGroups
+          ),
+        };
+      })
+      .sort((a, b) => a.subject.localeCompare(b.subject));
+  }
+
+  /** Starts a fresh QR linking session (intended for Discord QR 4K or CLI). */
+  async startQrSession(options: { printTerminalQr?: boolean } = {}): Promise<string> {
+    if (this.status === 'connected') {
+      throw new Error('WhatsApp is already connected. Disconnect first to link another account.');
+    }
+    this.printTerminalQr = Boolean(options.printTerminalQr);
+    await this.teardownSocketOnly();
+    if (!(await this.hasSavedSession())) {
+      await fs.rm(this.config.authDir, { recursive: true, force: true });
+    }
+
+    const qrPromise = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error('Timed out waiting for WhatsApp QR code.'));
+      }, 25_000);
+
+      const onQr = (qr: string) => {
+        cleanup();
+        resolve(qr);
+      };
+      const onConnected = () => {
+        cleanup();
+        reject(new Error('WhatsApp connected before QR was needed.'));
+      };
+      const onClosed = (reason: string) => {
+        cleanup();
+        reject(new Error(`WhatsApp connection closed before generating QR (${reason}).`));
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        this.off('qr', onQr);
+        this.off('connected', onConnected);
+        this.off('closed', onClosed);
+      };
+
+      this.on('qr', onQr);
+      this.on('connected', onConnected);
+      this.on('closed', onClosed);
+    });
+
+    await this.connectInternal({ pairingPhone: '' });
+    return qrPromise;
+  }
+
+  /** Starts a fresh pairing-code linking session for the given phone number. */
+  async requestPairingSession(phoneDigits: string): Promise<string> {
+    if (this.status === 'connected') {
+      throw new Error('WhatsApp is already connected. Disconnect first to link another account.');
+    }
+    const sanitized = phoneDigits.replace(/\D/g, '');
+    if (sanitized.length < 7 || sanitized.length > 15) {
+      throw new Error('Invalid phone number. Include country code without + or spaces (7–15 digits).');
+    }
+
+    this.printTerminalQr = false;
+    await this.teardownSocketOnly();
+    if (!(await this.hasSavedSession())) {
+      await fs.rm(this.config.authDir, { recursive: true, force: true });
+    }
+
+    const sock = await this.connectInternal({ pairingPhone: sanitized });
+    await new Promise<void>((resolve, reject) => {
+      if (this.latestQr) {
+        resolve();
+        return;
+      }
+      const timeout = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, 2500);
+      const onQr = () => {
+        cleanup();
+        resolve();
+      };
+      const onClosed = (reason: string) => {
+        cleanup();
+        reject(new Error(`Connection closed before pairing code could be requested (${reason}).`));
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        this.off('qr', onQr);
+        this.off('closed', onClosed);
+      };
+      this.on('qr', onQr);
+      this.on('closed', onClosed);
+    });
+
+    const code = await sock.requestPairingCode(sanitized);
+    this.emit('pairing-code', code);
+    return code;
+  }
+
+  /** Auto-connects using saved credentials (or CLI mode if run standalone). */
+  async connectExistingOrCli(): Promise<void> {
+    const hasSaved = await this.hasSavedSession();
+    if (!hasSaved) {
+      this.printTerminalQr = !this.config.pairingPhoneNumber;
+    }
+    await this.connectInternal({ pairingPhone: hasSaved ? '' : this.config.pairingPhoneNumber });
+  }
+
+  async disconnectAndClearAuth(): Promise<void> {
+    const sock = this.currentSock;
+    const wasConnected = this.status === 'connected';
+    if (sock && wasConnected) {
+      try {
+        await Promise.race([
+          sock.logout(),
+          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      } catch {
+        // Ignore logout errors while clearing auth.
+      }
+    }
+    await this.teardownSocketOnly();
+    this.status = 'disconnected';
+    this.connectedAt = undefined;
+    this.latestQr = undefined;
+    this.groupMetaCache.clear();
+    await fs.rm(this.config.authDir, { recursive: true, force: true });
+    this.emit('disconnected', 'manual');
+  }
+
+  async shutdown(): Promise<void> {
+    await this.teardownSocketOnly();
+    this.status = 'disconnected';
+  }
+
+  private async teardownSocketOnly(): Promise<void> {
+    this.sessionEpoch++;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    const sock = this.currentSock;
+    this.currentSock = undefined;
+    this.latestQr = undefined;
+    if (sock) {
+      try {
+        sock.end(undefined);
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+
+  private async connectInternal(opts: { pairingPhone: string }): Promise<WASocket> {
+    const epoch = ++this.sessionEpoch;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+
+    this.status = 'connecting';
+    this.latestQr = undefined;
+
+    const { state, saveCreds } = await useMultiFileAuthState(this.config.authDir);
+
+    let version: [number, number, number] | undefined;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+      this.logger.info({ version }, 'Usando versión de WhatsApp Web');
+    } catch (err) {
+      this.logger.warn({ err }, 'No se pudo consultar la última versión de WA Web; usando versión por defecto');
+    }
+
+    const sock = makeWASocket({
+      ...(version ? { version } : {}),
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, this.logger),
+      },
+      logger: this.logger,
+      browser: Browsers.ubuntu('Chrome'),
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
+      cachedGroupMetadata: async (jid) => this.groupMetaCache.get(jid)?.meta,
+    });
+
+    this.currentSock = sock;
+    let pairingRequested = false;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('groups.update', (updates) => {
+      for (const u of updates) {
+        if (u.id) this.groupMetaCache.delete(u.id);
+      }
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      if (epoch !== this.sessionEpoch) return;
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        this.latestQr = qr;
+        this.emit('qr', qr);
+        if (this.printTerminalQr && !opts.pairingPhone) {
+          this.logger.info('Escanea este código QR con WhatsApp (Dispositivos vinculados):');
+          qrcode.generate(qr, { small: true });
+        }
+      }
+
+      if (
+        opts.pairingPhone &&
+        !state.creds.registered &&
+        !pairingRequested &&
+        (connection === 'connecting' || Boolean(qr))
+      ) {
+        pairingRequested = true;
+        setTimeout(async () => {
+          if (epoch !== this.sessionEpoch) return;
+          try {
+            const code = await sock.requestPairingCode(opts.pairingPhone);
+            this.logger.info(`Código de emparejamiento (Pairing Code): ${code}`);
+            this.emit('pairing-code', code);
+          } catch (err) {
+            pairingRequested = false;
+            this.logger.error({ err }, 'Error solicitando Pairing Code');
+          }
+        }, 1500);
+      }
+
+      if (connection === 'open') {
+        this.reconnectAttempts = 0;
+        this.status = 'connected';
+        this.connectedAt = Date.now();
+        this.latestQr = undefined;
+        this.logger.info({ user: sock.user?.id }, 'Bot de WhatsApp conectado');
+        this.emit('connected', { userId: sock.user?.id, userName: sock.user?.name });
+        await this.printParticipatingGroups(sock);
+      } else if (connection === 'close') {
+        const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        this.status = 'disconnected';
+        this.connectedAt = undefined;
+
+        if (loggedOut) {
+          this.logger.error(
+            `Sesión cerrada (${statusCode}). Se limpiarán las credenciales de "${this.config.authDir}".`
+          );
+          await fs.rm(this.config.authDir, { recursive: true, force: true });
+          this.emit('closed', `loggedOut:${statusCode}`);
+          return;
+        }
+
+        // Only auto-reconnect if we already had credentials or were waiting to reconnect.
+        const saved = await this.hasSavedSession();
+        if (!saved && this.reconnectAttempts >= 2) {
+          this.emit('closed', `status:${statusCode ?? 'unknown'}`);
+          return;
+        }
+
+        this.reconnectAttempts++;
+        const delayMs = Math.min(30_000, 1500 * Math.min(this.reconnectAttempts, 10));
+        this.logger.warn({ statusCode, delayMs }, 'Conexión WhatsApp cerrada; reconectando...');
+        this.reconnectTimer = setTimeout(() => {
+          if (epoch !== this.sessionEpoch) return;
+          void this.connectInternal({ pairingPhone: saved ? '' : opts.pairingPhone });
+        }, delayMs);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (epoch !== this.sessionEpoch || type !== 'notify') return;
+      for (const msg of messages) {
+        void this.processIncomingMessage(sock, msg).catch((err) => {
+          this.logger.error({ err }, 'Error no controlado procesando mensaje');
+        });
+      }
+    });
+
+    return sock;
+  }
+
+  private async getGroupMeta(sock: WASocket, groupJid: string): Promise<GroupMetadata | undefined> {
+    const cached = this.groupMetaCache.get(groupJid);
     if (cached && Date.now() - cached.fetchedAt < 5 * 60_000) {
       return cached.meta;
     }
     try {
       const meta = await sock.groupMetadata(groupJid);
-      groupMetaCache.set(groupJid, { meta, fetchedAt: Date.now() });
+      this.groupMetaCache.set(groupJid, { meta, fetchedAt: Date.now() });
       return meta;
     } catch (err) {
-      logger.warn({ err, groupJid }, 'No se pudo obtener metadata del grupo');
+      this.logger.warn({ err, groupJid }, 'No se pudo obtener metadata del grupo');
       return undefined;
     }
   }
 
-  async function safeReact(sock: WASocket, msg: WAMessage, emoji: string): Promise<void> {
+  private async safeReact(sock: WASocket, msg: WAMessage, emoji: string): Promise<void> {
     if (!msg.key.remoteJid) return;
     try {
       const sent = await sock.sendMessage(msg.key.remoteJid, {
         react: { text: emoji, key: msg.key },
       });
-      botSentMessageIds.add(sent?.key.id);
+      this.botSentMessageIds.add(sent?.key.id);
     } catch (err) {
-      logger.debug({ err, emoji }, 'No se pudo enviar reacción');
+      this.logger.debug({ err, emoji }, 'No se pudo enviar reacción');
     }
   }
 
-  async function sendTextReply(sock: WASocket, msg: WAMessage, text: string): Promise<void> {
+  private async sendTextReply(sock: WASocket, msg: WAMessage, text: string): Promise<void> {
     const jid = msg.key.remoteJid;
     if (!jid) return;
     const sent = await sock.sendMessage(jid, { text }, { quoted: msg });
-    botSentMessageIds.add(sent?.key.id);
+    this.botSentMessageIds.add(sent?.key.id);
   }
 
-  async function printParticipatingGroups(sock: WASocket): Promise<void> {
+  private async printParticipatingGroups(sock: WASocket): Promise<void> {
     try {
-      const groups = await sock.groupFetchAllParticipating();
-      const entries = Object.values(groups);
-      logger.info(`Grupos y comunidades detectados (${entries.length}):`);
-      for (const g of entries) {
-        groupMetaCache.set(g.id, { meta: g, fetchedAt: Date.now() });
+      const groups = await this.getParticipatingGroupsSnapshot();
+      this.logger.info(`Grupos y comunidades detectados (${groups.length}):`);
+      for (const g of groups) {
         const roleTag = g.isCommunity
           ? 'COMUNIDAD'
           : g.linkedParent
             ? `SUBGRUPO (comunidad: ${g.linkedParent})`
             : 'GRUPO';
-        const authorized = isChatAllowed(g.id, g, config) ? 'AUTORIZADO' : 'bloqueado';
-        logger.info(`  [${roleTag}] [${authorized}] "${g.subject}" -> ${g.id}`);
+        const authorized = g.authorized ? 'AUTORIZADO' : 'bloqueado';
+        this.logger.info(`  [${roleTag}] [${authorized}] "${g.subject}" -> ${g.id}`);
       }
-      if (config.allowedGroups.size === 0 && config.allowedCommunities.size === 0) {
-        logger.warn(
-          'ALLOWED_GROUPS y ALLOWED_COMMUNITIES están vacíos en .env. Copia uno de los IDs de arriba o escribe #id en tu grupo.'
+      if (
+        this.config.allowedGroups.size === 0 &&
+        this.config.allowedCommunities.size === 0 &&
+        this.groupSettings.getRuntimeAllowedGroups().size === 0 &&
+        this.groupSettings.getRuntimeAllowedCommunities().size === 0
+      ) {
+        this.logger.warn(
+          'No hay grupos/comunidades autorizados aún. Usa Check Status en Discord, /wagroup allow o #id en WhatsApp.'
         );
       }
     } catch (err) {
-      logger.warn({ err }, 'No se pudo listar los grupos al iniciar');
+      this.logger.warn({ err }, 'No se pudo listar los grupos al iniciar');
     }
   }
 
-  async function processIncomingMessage(sock: WASocket, msg: WAMessage): Promise<void> {
+  private async processIncomingMessage(sock: WASocket, msg: WAMessage): Promise<void> {
     const chatJid = msg.key.remoteJid;
     if (!chatJid || !msg.message) return;
     if (isJidStatusBroadcast(chatJid) || isJidNewsletter(chatJid)) return;
-    if (botSentMessageIds.has(msg.key.id)) return;
+    if (this.botSentMessageIds.has(msg.key.id)) return;
 
     const unwrapped = unwrapExtendedMessageContent(msg.message);
     if (!unwrapped) return;
 
     const text = extractMessageText(unwrapped);
-    const command = parseBotCommand(text, config.commandPrefixes);
+    const command = parseBotCommand(text, this.config.commandPrefixes);
     const isGroup = isJidGroup(chatJid);
-    const groupMeta = isGroup ? await getGroupMeta(sock, chatJid) : undefined;
+    const groupMeta = isGroup ? await this.getGroupMeta(sock, chatJid) : undefined;
 
     if (command?.kind === 'get_id') {
-      if (!isOwnerSender(msg, config) && !(isGroup && isGroupAdminSender(msg, groupMeta, config))) {
+      if (!isOwnerSender(msg, this.config) && !(isGroup && isGroupAdminSender(msg, groupMeta, this.config))) {
         return;
       }
       const lines = [
@@ -305,20 +692,20 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
         ...(groupMeta?.linkedParent
           ? [`*Comunidad padre (ALLOWED_COMMUNITIES):* \`${groupMeta.linkedParent}\``]
           : []),
-        `*Estado en .env:* ${isChatAllowed(chatJid, groupMeta, config) ? 'Autorizado ✅' : 'No autorizado ⚠️'}`,
+        `*Estado:* ${isChatAllowed(chatJid, groupMeta, this.config, this.groupSettings) ? 'Autorizado ✅' : 'No autorizado ⚠️'}`,
       ];
-      await sendTextReply(sock, msg, lines.join('\n'));
+      await this.sendTextReply(sock, msg, lines.join('\n'));
       return;
     }
 
-    if (!isChatAllowed(chatJid, groupMeta, config)) {
+    if (!isChatAllowed(chatJid, groupMeta, this.config, this.groupSettings)) {
       return;
     }
 
     if (command?.kind === 'help') {
-      const p = config.commandPrefixes[0] ?? '#';
+      const p = this.config.commandPrefixes[0] ?? '#';
       const autoActive = isGroup
-        ? groupSettings.isAutoStickerEnabled(chatJid, config.autoStickerInAllowedGroups)
+        ? this.groupSettings.isAutoStickerEnabled(chatJid, this.config.autoStickerInAllowedGroups)
         : false;
       const helpMsg = [
         '*StickerAudio Bot*',
@@ -331,20 +718,23 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
             ]
           : []),
       ].join('\n');
-      await sendTextReply(sock, msg, helpMsg);
+      await this.sendTextReply(sock, msg, helpMsg);
       return;
     }
 
     if (command?.kind === 'toggle_autosticker') {
       if (!isGroup) return;
-      if (!isGroupAdminSender(msg, groupMeta, config)) {
-        await sendTextReply(sock, msg, 'Solo administradores del grupo pueden cambiar el modo automático.');
+      if (!isGroupAdminSender(msg, groupMeta, this.config)) {
+        await this.sendTextReply(sock, msg, 'Solo administradores del grupo pueden cambiar el modo automático.');
         return;
       }
-      const current = groupSettings.isAutoStickerEnabled(chatJid, config.autoStickerInAllowedGroups);
+      const current = this.groupSettings.isAutoStickerEnabled(
+        chatJid,
+        this.config.autoStickerInAllowedGroups
+      );
       const next = command.enabled ?? !current;
-      await groupSettings.setAutoSticker(chatJid, next);
-      await sendTextReply(
+      await this.groupSettings.setAutoSticker(chatJid, next);
+      await this.sendTextReply(
         sock,
         msg,
         next
@@ -375,12 +765,13 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
     if (!visual) return;
 
     const autoEnabledForGroup =
-      isGroup && groupSettings.isAutoStickerEnabled(chatJid, config.autoStickerInAllowedGroups);
+      isGroup &&
+      this.groupSettings.isAutoStickerEnabled(chatJid, this.config.autoStickerInAllowedGroups);
 
     if (!isStickerCommand) {
       if (!autoEnabledForGroup) return;
-      if (msg.key.fromMe && !config.processOwnMessages) return;
-      if (visual.kind === 'image' && !visual.isGifPlayback && !config.autoStickerIncludeImages) return;
+      if (msg.key.fromMe && !this.config.processOwnMessages) return;
+      if (visual.kind === 'image' && !visual.isGifPlayback && !this.config.autoStickerIncludeImages) return;
     }
 
     const includeAudio =
@@ -395,17 +786,17 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
         ? extractAudioFromContent(quotedUnwrapped, quotedKey)
         : undefined;
 
-    const fit: StickerFit = command?.fitOverride ?? config.stickerFit;
+    const fit: StickerFit = command?.fitOverride ?? this.config.stickerFit;
 
-    await jobQueue.run(async () => {
-      await safeReact(sock, msg, config.reactProcessing);
+    await this.jobQueue.run(async () => {
+      await this.safeReact(sock, msg, this.config.reactProcessing);
 
       try {
         const visualBuffer = await downloadMediaMessage(
           { key: visual.sourceKey, message: visual.message },
           'buffer',
           {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
+          { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
         );
 
         let externalAudioBuffer: Buffer | undefined;
@@ -414,7 +805,7 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
             { key: externalAudioRef.sourceKey, message: externalAudioRef.message },
             'buffer',
             {},
-            { logger, reuploadRequest: sock.updateMediaMessage }
+            { logger: this.logger, reuploadRequest: sock.updateMediaMessage }
           );
         }
 
@@ -423,13 +814,13 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
           inputMime: visual.mimetype,
           externalAudioBuffer,
           includeAudio,
-          packName: config.stickerPackName,
-          author: config.stickerAuthor,
-          emoji: config.stickerEmoji,
+          packName: this.config.stickerPackName,
+          author: this.config.stickerAuthor,
+          emoji: this.config.stickerEmoji,
           fit,
-          maxDurationSeconds: config.maxDurationSeconds,
-          ffmpegPath: config.ffmpegPath,
-          ffprobePath: config.ffprobePath,
+          maxDurationSeconds: this.config.maxDurationSeconds,
+          ffmpegPath: this.config.ffmpegPath,
+          ffprobePath: this.config.ffprobePath,
         });
 
         const ephemeralExpiration =
@@ -438,13 +829,14 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
         const sent = await sendConvertedSticker(sock, chatJid, converted, {
           quoted: msg,
           ephemeralExpiration,
-          emoji: config.stickerEmoji,
-          logger,
+          emoji: this.config.stickerEmoji,
+          logger: this.logger,
         });
-        botSentMessageIds.add(sent?.key.id);
+        this.botSentMessageIds.add(sent?.key.id);
+        this.stickersGenerated++;
 
-        await safeReact(sock, msg, config.reactDone);
-        logger.info(
+        await this.safeReact(sock, msg, this.config.reactDone);
+        this.logger.info(
           {
             chatJid,
             withSound: Boolean(converted.oggBuffer),
@@ -454,116 +846,11 @@ export async function startStickerAudioBot(config: AppConfig): Promise<void> {
           'Sticker enviado correctamente'
         );
       } catch (err) {
-        logger.error({ err, chatJid }, 'Error procesando media para sticker');
-        await safeReact(sock, msg, config.reactError);
+        this.logger.error({ err, chatJid }, 'Error procesando media para sticker');
+        await this.safeReact(sock, msg, this.config.reactError);
         const detail = err instanceof Error ? err.message : 'Error inesperado al convertir el archivo';
-        await sendTextReply(sock, msg, `No se pudo crear el sticker: ${detail}`);
+        await this.sendTextReply(sock, msg, `No se pudo crear el sticker: ${detail}`);
       }
     });
   }
-
-  async function connect(): Promise<void> {
-    const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
-
-    let version: [number, number, number] | undefined;
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest.version;
-      logger.info({ version }, 'Usando versión de WhatsApp Web');
-    } catch (err) {
-      logger.warn({ err }, 'No se pudo consultar la última versión de WA Web; usando versión por defecto');
-    }
-
-    const sock = makeWASocket({
-      ...(version ? { version } : {}),
-      auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger),
-      },
-      logger,
-      browser: Browsers.ubuntu('Chrome'),
-      markOnlineOnConnect: false,
-      generateHighQualityLinkPreview: false,
-      cachedGroupMetadata: async (jid) => {
-        const cached = groupMetaCache.get(jid);
-        return cached?.meta;
-      },
-    });
-
-    currentSock = sock;
-    let pairingRequested = false;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('groups.update', (updates) => {
-      for (const u of updates) {
-        if (u.id) groupMetaCache.delete(u.id);
-      }
-    });
-
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr } = update;
-
-      if (qr && !config.pairingPhoneNumber) {
-        logger.info('Escanea este código QR con WhatsApp (Dispositivos vinculados):');
-        qrcode.generate(qr, { small: true });
-      }
-
-      if (
-        config.pairingPhoneNumber &&
-        !state.creds.registered &&
-        !pairingRequested &&
-        (connection === 'connecting' || Boolean(qr))
-      ) {
-        pairingRequested = true;
-        setTimeout(async () => {
-          try {
-            const code = await sock.requestPairingCode(config.pairingPhoneNumber);
-            logger.info(`Código de emparejamiento (Pairing Code): ${code}`);
-          } catch (err) {
-            pairingRequested = false;
-            logger.error({ err }, 'Error solicitando Pairing Code');
-          }
-        }, 1500);
-      }
-
-      if (connection === 'open') {
-        reconnectAttempts = 0;
-        logger.info({ user: sock.user?.id }, 'Bot conectado a WhatsApp');
-        await printParticipatingGroups(sock);
-      } else if (connection === 'close') {
-        const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
-        const loggedOut = statusCode === DisconnectReason.loggedOut;
-        if (loggedOut) {
-          logger.error(
-            `Sesión cerrada (${statusCode}). Elimina la carpeta "${config.authDir}" y vuelve a vincular.`
-          );
-          return;
-        }
-        reconnectAttempts++;
-        const delayMs = Math.min(30_000, 1500 * Math.min(reconnectAttempts, 10));
-        logger.warn({ statusCode, delayMs }, 'Conexión cerrada; reconectando...');
-        setTimeout(() => {
-          void connect();
-        }, delayMs);
-      }
-    });
-
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const msg of messages) {
-        void processIncomingMessage(sock, msg).catch((err) => {
-          logger.error({ err }, 'Error no controlado procesando mensaje');
-        });
-      }
-    });
-  }
-
-  process.once('SIGINT', () => {
-    logger.info('Cerrando bot...');
-    currentSock?.end(undefined);
-    process.exit(0);
-  });
-
-  await connect();
 }

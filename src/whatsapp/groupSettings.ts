@@ -1,9 +1,18 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { normalizeGroupJid } from '../config.js';
+
+interface PersistedSettingsFile {
+  autoSticker?: Record<string, boolean>;
+  allowedGroups?: string[];
+  allowedCommunities?: string[];
+}
 
 export class GroupSettingsStore {
   private readonly filePath: string;
-  private overrides: Record<string, boolean> = {};
+  private autoOverrides: Record<string, boolean> = {};
+  private extraAllowedGroups = new Set<string>();
+  private extraAllowedCommunities = new Set<string>();
 
   constructor(dataDir: string) {
     this.filePath = path.join(dataDir, 'group-settings.json');
@@ -13,14 +22,33 @@ export class GroupSettingsStore {
     try {
       const raw = await fs.readFile(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const clean: Record<string, boolean> = {};
-        for (const [key, val] of Object.entries(parsed)) {
-          if (typeof val === 'boolean') {
-            clean[key.toLowerCase()] = val;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+
+      const obj = parsed as PersistedSettingsFile & Record<string, unknown>;
+      // Support both new structured format and legacy flat boolean map.
+      if (obj.autoSticker && typeof obj.autoSticker === 'object') {
+        for (const [k, v] of Object.entries(obj.autoSticker)) {
+          if (typeof v === 'boolean') this.autoOverrides[k.toLowerCase()] = v;
+        }
+      } else {
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof v === 'boolean') this.autoOverrides[k.toLowerCase()] = v;
+        }
+      }
+
+      if (Array.isArray(obj.allowedGroups)) {
+        for (const g of obj.allowedGroups) {
+          if (typeof g === 'string' && g.trim()) {
+            this.extraAllowedGroups.add(normalizeGroupJid(g));
           }
         }
-        this.overrides = clean;
+      }
+      if (Array.isArray(obj.allowedCommunities)) {
+        for (const c of obj.allowedCommunities) {
+          if (typeof c === 'string' && c.trim()) {
+            this.extraAllowedCommunities.add(normalizeGroupJid(c));
+          }
+        }
       }
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -30,17 +58,62 @@ export class GroupSettingsStore {
     }
   }
 
+  private async persist(): Promise<void> {
+    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+    const data: PersistedSettingsFile = {
+      autoSticker: this.autoOverrides,
+      allowedGroups: Array.from(this.extraAllowedGroups),
+      allowedCommunities: Array.from(this.extraAllowedCommunities),
+    };
+    await fs.writeFile(this.filePath, JSON.stringify(data, null, 2), 'utf8');
+  }
+
   isAutoStickerEnabled(groupJid: string, defaultEnabled: boolean): boolean {
     const key = groupJid.toLowerCase();
-    if (key in this.overrides) {
-      return Boolean(this.overrides[key]);
+    if (key in this.autoOverrides) {
+      return Boolean(this.autoOverrides[key]);
     }
     return defaultEnabled;
   }
 
   async setAutoSticker(groupJid: string, enabled: boolean): Promise<void> {
-    this.overrides[groupJid.toLowerCase()] = enabled;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await fs.writeFile(this.filePath, JSON.stringify(this.overrides, null, 2), 'utf8');
+    this.autoOverrides[groupJid.toLowerCase()] = enabled;
+    await this.persist();
+  }
+
+  getRuntimeAllowedGroups(): ReadonlySet<string> {
+    return this.extraAllowedGroups;
+  }
+
+  getRuntimeAllowedCommunities(): ReadonlySet<string> {
+    return this.extraAllowedCommunities;
+  }
+
+  async addAllowedGroup(groupJid: string): Promise<string> {
+    const norm = normalizeGroupJid(groupJid);
+    this.extraAllowedGroups.add(norm);
+    await this.persist();
+    return norm;
+  }
+
+  async removeAllowedGroup(groupJid: string): Promise<boolean> {
+    const norm = normalizeGroupJid(groupJid);
+    const removed = this.extraAllowedGroups.delete(norm);
+    if (removed) await this.persist();
+    return removed;
+  }
+
+  async addAllowedCommunity(communityJid: string): Promise<string> {
+    const norm = normalizeGroupJid(communityJid);
+    this.extraAllowedCommunities.add(norm);
+    await this.persist();
+    return norm;
+  }
+
+  async removeAllowedCommunity(communityJid: string): Promise<boolean> {
+    const norm = normalizeGroupJid(communityJid);
+    const removed = this.extraAllowedCommunities.delete(norm);
+    if (removed) await this.persist();
+    return removed;
   }
 }

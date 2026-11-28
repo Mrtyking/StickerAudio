@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ComponentType, PermissionFlagsBits, type APIInteractionGuildMember } from 'discord.js';
+import { loadConfig } from '../src/config.js';
+import { canUseControlPanel, isGuildAllowed, memberHasRole } from '../src/discord/discordGuard.js';
+import {
+  BANNER_ATTACHMENT_NAME,
+  buildMainPanelContainer,
+  buildPairingCodeContainer,
+  buildQrContainer,
+  buildStatusContainer,
+  formatPairingCode,
+  PANEL_BUTTON_IDS,
+  QR_ATTACHMENT_NAME,
+} from '../src/discord/panelBuilder.js';
+
+test('discordGuard enforces guild whitelist and allowed role / admin access', () => {
+  const cfg = loadConfig({
+    DISCORD_ALLOWED_GUILD_IDS: '1539196908130533427',
+    DISCORD_ALLOWED_ROLE_ID: '1539196908130533429',
+  });
+
+  assert.equal(isGuildAllowed('1539196908130533427', cfg.discordAllowedGuildIds), true);
+  assert.equal(isGuildAllowed('999999999999999999', cfg.discordAllowedGuildIds), false);
+  assert.equal(isGuildAllowed(null, cfg.discordAllowedGuildIds), false);
+
+  const memberWithRole = { roles: ['1539196908130533429'] } as unknown as APIInteractionGuildMember;
+  const memberWithoutRole = { roles: ['111111111111111111'] } as unknown as APIInteractionGuildMember;
+
+  assert.equal(memberHasRole(memberWithRole, '1539196908130533429'), true);
+  assert.equal(memberHasRole(memberWithoutRole, '1539196908130533429'), false);
+
+  assert.equal(canUseControlPanel(memberWithRole, '0', cfg), true);
+  assert.equal(canUseControlPanel(memberWithoutRole, '0', cfg), false);
+  assert.equal(
+    canUseControlPanel(memberWithoutRole, PermissionFlagsBits.Administrator.toString(), cfg),
+    true
+  );
+});
+
+test('panelBuilder generates valid Components V2 Container with MediaGallery and Section buttons', () => {
+  const cfg = loadConfig({
+    DISCORD_PANEL_TITLE: 'StickerAudio Sync',
+    DISCORD_ACCENT_COLOR: '#5865F2',
+    DISCORD_QR_WIDTH: '3840',
+  });
+
+  const panelJson = buildMainPanelContainer(cfg, true).toJSON();
+  assert.equal(panelJson.type, ComponentType.Container);
+  assert.equal(panelJson.accent_color, 0x5865f2);
+
+  const gallery = panelJson.components.find((c) => c.type === ComponentType.MediaGallery);
+  assert.ok(gallery && 'items' in gallery);
+  assert.equal(gallery.items[0]?.media.url, `attachment://${BANNER_ATTACHMENT_NAME}`);
+
+  const sections = panelJson.components.filter((c) => c.type === ComponentType.Section);
+  assert.equal(sections.length, 4);
+
+  const buttonIds = sections.map((s) => ('accessory' in s && 'custom_id' in s.accessory ? s.accessory.custom_id : ''));
+  assert.deepEqual(buttonIds, [
+    PANEL_BUTTON_IDS.QR,
+    PANEL_BUTTON_IDS.PAIRING,
+    PANEL_BUTTON_IDS.STATUS,
+    PANEL_BUTTON_IDS.DISCONNECT,
+  ]);
+
+  const qrJson = buildQrContainer(cfg, 3840).toJSON();
+  const qrGallery = qrJson.components.find((c) => c.type === ComponentType.MediaGallery);
+  assert.ok(qrGallery && 'items' in qrGallery);
+  assert.equal(qrGallery.items[0]?.media.url, `attachment://${QR_ATTACHMENT_NAME}`);
+
+  assert.equal(formatPairingCode('abcd1234'), 'ABCD-1234');
+  const pairJson = buildPairingCodeContainer(cfg, '15551234567', 'abcd1234').toJSON();
+  assert.equal(pairJson.type, ComponentType.Container);
+
+  const statusJson = buildStatusContainer(
+    cfg,
+    {
+      status: 'connected',
+      userId: '15551234567@s.whatsapp.net',
+      userName: 'Bot',
+      connectedAt: Date.now(),
+      stickersGenerated: 3,
+      activeJobs: 0,
+      queuedJobs: 0,
+      hasSavedCreds: true,
+      allowedGroups: ['120363000000000001@g.us'],
+      allowedCommunities: [],
+    },
+    [
+      {
+        id: '120363000000000001@g.us',
+        subject: 'Stickers con audio',
+        isCommunity: false,
+        authorized: true,
+        autoStickerEnabled: true,
+      },
+    ]
+  ).toJSON();
+  assert.equal(statusJson.type, ComponentType.Container);
+});
