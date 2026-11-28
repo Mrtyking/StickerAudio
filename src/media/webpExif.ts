@@ -34,7 +34,7 @@ export function buildWhatsAppExifChunk(options: WhatsAppStickerExifOptions): Buf
   const author = options.author.trim().slice(0, 128);
   const meta: WhatsAppStickerMetadata = {
     'sticker-pack-id': deterministicPackId(packName, author),
-    emojis: options.emojis && options.emojis.length > 0 ? options.emojis : ['🔊'],
+    emojis: (options.emojis ?? []).filter(Boolean),
   };
   if (packName) meta['sticker-pack-name'] = packName;
   if (author) meta['sticker-pack-publisher'] = author;

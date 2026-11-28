@@ -16,10 +16,9 @@ Bot de WhatsApp + panel de control en **Discord Components V2** construido con *
   - **Server Whitelist (`DISCORD_ALLOWED_GUILD_IDS`):** si el bot es añadido a cualquier servidor que no esté en la whitelist, se sale automáticamente al iniciar o al dispararse `guildCreate`.
   - **Control por Rol (`DISCORD_ALLOWED_ROLE_ID`):** solo miembros con el rol configurado (o administradores) pueden interactuar con los botones del panel.
 - **Stickers con Sonido nativos de WhatsApp:**
-  - Reacciona con `⌛` al recibir un video o GIF en el grupo/comunidad autorizada.
-  - Convierte el video/GIF a WebP `512×512` (`<= 950 KB`) con metadatos EXIF de WhatsApp (`sticker-pack-name`, `sticker-pack-publisher` y `sound-sha256`).
+  - Convierte automáticamente cualquier video o GIF enviado en el grupo/comunidad activada con `/ready` a WebP `512×512` (`<= 950 KB`) con metadatos EXIF de WhatsApp (`sticker-pack-name`, `sticker-pack-publisher` y `sound-sha256`).
   - Extrae y codifica la pista de audio en **Ogg/Opus** (`audio/ogg; codecs=opus`, mono, 48 kHz, `<= 950 KB`).
-  - Envía el mensaje en formato nativo `audioStickerMessage` (campo `134` → `StickerMessage` + `AudioMessage` campo `26`) citando el mensaje original y cambia la reacción a `✅`.
+  - Envía el mensaje en formato nativo `audioStickerMessage` (campo `134` → `StickerMessage` + `AudioMessage` campo `26`) y elimina automáticamente el video original del chat.
 
 ---
 

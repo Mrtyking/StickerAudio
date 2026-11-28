@@ -203,6 +203,8 @@ export class WhatsAppManager extends EventEmitter {
   readonly logger: pino.Logger;
   private readonly jobQueue: AsyncConcurrencyQueue;
   private readonly botSentMessageIds = new BoundedIdSet();
+  private readonly sentMessagesCache = new Map<string, proto.IMessage>();
+  private readonly sentMessagesOrder: string[] = [];
   private readonly groupMetaCache = new Map<string, { meta: GroupMetadata; fetchedAt: number }>();
 
   private currentSock: WASocket | undefined;
@@ -428,6 +430,20 @@ export class WhatsAppManager extends EventEmitter {
     }
   }
 
+  private rememberSentMessage(sent: WAMessage | undefined): void {
+    const id = sent?.key?.id;
+    if (!id) return;
+    this.botSentMessageIds.add(id);
+    if (sent.message) {
+      this.sentMessagesCache.set(id, sent.message);
+      this.sentMessagesOrder.push(id);
+      if (this.sentMessagesOrder.length > 300) {
+        const oldest = this.sentMessagesOrder.shift();
+        if (oldest) this.sentMessagesCache.delete(oldest);
+      }
+    }
+  }
+
   private async connectInternal(opts: { pairingPhone: string }): Promise<WASocket> {
     const epoch = ++this.sessionEpoch;
     if (this.reconnectTimer) {
@@ -454,16 +470,20 @@ export class WhatsAppManager extends EventEmitter {
       this.logger.warn({ err }, 'No se pudo consultar la última versión de WA Web; usando versión por defecto');
     }
 
+    const baileysLogger = this.logger.child({ module: 'baileys' }, { level: 'warn' });
+
     const sock = makeWASocket({
       ...(version ? { version } : {}),
       auth: {
         creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, this.logger),
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
       },
-      logger: this.logger,
+      logger: baileysLogger,
       browser: Browsers.ubuntu('Chrome'),
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
+      shouldSyncHistoryMessage: () => false,
+      getMessage: async (key) => (key.id ? this.sentMessagesCache.get(key.id) : undefined),
       cachedGroupMetadata: async (jid) => this.groupMetaCache.get(jid)?.meta,
     });
 
@@ -592,12 +612,12 @@ export class WhatsAppManager extends EventEmitter {
   }
 
   private async safeReact(sock: WASocket, msg: WAMessage, emoji: string): Promise<void> {
-    if (!msg.key.remoteJid) return;
+    if (!emoji || !msg.key.remoteJid) return;
     try {
       const sent = await sock.sendMessage(msg.key.remoteJid, {
         react: { text: emoji, key: msg.key },
       });
-      this.botSentMessageIds.add(sent?.key.id);
+      this.rememberSentMessage(sent);
     } catch (err) {
       this.logger.debug({ err, emoji }, 'No se pudo enviar reacción');
     }
@@ -608,7 +628,7 @@ export class WhatsAppManager extends EventEmitter {
     if (!jid || !msg.key.id) return false;
     try {
       const sent = await sock.sendMessage(jid, { delete: msg.key });
-      this.botSentMessageIds.add(sent?.key.id);
+      this.rememberSentMessage(sent);
       return true;
     } catch (err) {
       this.logger.debug({ err, jid }, 'No se pudo borrar el mensaje original (¿el bot es admin del grupo?)');
@@ -620,7 +640,7 @@ export class WhatsAppManager extends EventEmitter {
     const jid = msg.key.remoteJid;
     if (!jid) return;
     const sent = await sock.sendMessage(jid, { text }, { quoted: msg });
-    this.botSentMessageIds.add(sent?.key.id);
+    this.rememberSentMessage(sent);
   }
 
   private async printParticipatingGroups(sock: WASocket): Promise<void> {
@@ -677,12 +697,14 @@ export class WhatsAppManager extends EventEmitter {
         await this.sendTextReply(
           sock,
           msg,
-          `✅ *Grupo activado.*\nEnvía cualquier video o GIF (máx. *${this.config.maxDurationSeconds}s*) y se convertirá automáticamente en Sticker con Sonido. Escribe \`/ayuda\` para ver los límites.`
+          `*Grupo activado.*\nEnvía cualquier video o GIF (máx. *${this.config.maxDurationSeconds}s*) y se convertirá automáticamente en Sticker con Sonido. Escribe \`/ayuda\` para ver los límites.`
         );
+        this.logger.info({ chatJid }, 'Grupo activado con /ready');
       } else {
         await this.groupSettings.removeAllowedGroup(chatJid);
         await this.groupSettings.removeAllowedCommunity(chatJid);
-        await this.sendTextReply(sock, msg, '⛔ *Grupo desactivado.* Escribe `/ready` para activarlo otra vez.');
+        await this.sendTextReply(sock, msg, '*Grupo desactivado.* Escribe `/ready` para activarlo otra vez.');
+        this.logger.info({ chatJid }, 'Grupo desactivado con /unready');
       }
       return;
     }
@@ -749,9 +771,9 @@ export class WhatsAppManager extends EventEmitter {
           quoted: this.config.deleteSourceMessage ? undefined : msg,
           ephemeralExpiration,
           emoji: this.config.stickerEmoji,
-          logger: this.logger,
+          logger: this.logger.child({ module: 'baileys' }, { level: 'warn' }),
         });
-        this.botSentMessageIds.add(sent?.key.id);
+        this.rememberSentMessage(sent);
         this.stickersGenerated++;
 
         if (this.config.deleteSourceMessage) {

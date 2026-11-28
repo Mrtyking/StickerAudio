@@ -98,3 +98,23 @@ test('panelBuilder generates valid Components V2 Container with MediaGallery and
   assert.equal(statusSerialized.includes('NexOAuth2'), true);
   assert.equal(serialized.includes('NexOAuth2'), true);
 });
+
+test('src/ contains zero hardcoded emoji characters', async () => {
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}]/u;
+
+  async function scanDir(dir: string): Promise<void> {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await scanDir(full);
+      } else if (entry.name.endsWith('.ts')) {
+        const content = await fs.readFile(full, 'utf8');
+        assert.equal(emojiRegex.test(content), false, `Found emoji in ${full}`);
+      }
+    }
+  }
+
+  await scanDir(path.resolve('src'));
+});

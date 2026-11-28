@@ -234,7 +234,7 @@ async function encodeAnimatedWebp(
     const tagged = attachWhatsAppStickerExif(rawWebp, {
       packName: exifOptions.packName,
       author: exifOptions.author,
-      emojis: [exifOptions.emoji],
+      emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
       soundSha256: exifOptions.soundSha256,
     });
     if (tagged.length <= MAX_STICKER_BYTES) {
@@ -289,7 +289,7 @@ async function encodeStaticWebp(
     const tagged = attachWhatsAppStickerExif(rawWebp, {
       packName: exifOptions.packName,
       author: exifOptions.author,
-      emojis: [exifOptions.emoji],
+      emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
       soundSha256: exifOptions.soundSha256,
     });
     if (tagged.length <= MAX_STICKER_BYTES) {
@@ -328,7 +328,7 @@ async function encodeStaticWebp(
     const tagged = attachWhatsAppStickerExif(rawWebp, {
       packName: exifOptions.packName,
       author: exifOptions.author,
-      emojis: [exifOptions.emoji],
+      emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
       soundSha256: exifOptions.soundSha256,
     });
     if (tagged.length <= MAX_STICKER_BYTES) {
@@ -412,7 +412,7 @@ export async function convertToStickerMedia(options: ConvertStickerOptions): Pro
       const tagged = attachWhatsAppStickerExif(options.inputBuffer, {
         packName: exifOptions.packName,
         author: exifOptions.author,
-        emojis: [exifOptions.emoji],
+        emojis: exifOptions.emoji ? [exifOptions.emoji] : [],
         soundSha256,
       });
       return {

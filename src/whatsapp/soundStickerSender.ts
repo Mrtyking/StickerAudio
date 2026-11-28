@@ -92,7 +92,9 @@ export async function sendConvertedSticker(
   stickerMsg.width = media.width;
   stickerMsg.height = media.height;
   stickerMsg._soundStickerPremium = 0;
-  stickerMsg._soundStickerEmoji = options.emoji;
+  if (options.emoji) {
+    stickerMsg._soundStickerEmoji = options.emoji;
+  }
   stickerMsg._soundStickerAudio = audioMsg;
 
   const messagePayload: ExtendedMessage = {
